@@ -18,6 +18,7 @@ import { fileURLToPath } from 'url';
 import { ServiceConfig } from '../shared/types';
 import { writeFileAtomic } from './fsUtils';
 import { ProcessManager } from './processManager';
+import { loadLoginShellEnv } from './shellEnv';
 import { scanFolderForServices } from './workspaceScanner';
 
 interface WindowState {
@@ -43,10 +44,12 @@ function isTrustedRendererUrl(rawUrl: string): boolean {
   try {
     const url = new URL(rawUrl);
     if (url.protocol === 'file:') {
-      return (
-        path.resolve(fileURLToPath(url)).toLowerCase() ===
-        path.resolve(RENDERER_INDEX_PATH).toLowerCase()
-      );
+      const actual = path.resolve(fileURLToPath(url));
+      const expected = path.resolve(RENDERER_INDEX_PATH);
+      // Windows and macOS file systems are case-insensitive by default.
+      return process.platform === 'win32' || process.platform === 'darwin'
+        ? actual.toLowerCase() === expected.toLowerCase()
+        : actual === expected;
     }
     return trustedOrigins.has(url.origin);
   } catch {
@@ -219,8 +222,6 @@ function createMainWindow(): BrowserWindow {
 
   win.setMenuBarVisibility(false);
 
-  win.setMenuBarVisibility(false);
-
   if (saved.isMaximized) {
     win.maximize();
   }
@@ -243,31 +244,9 @@ function createMainWindow(): BrowserWindow {
     saveWindowState(win);
     if (isQuitting) return;
 
-    const running = processManager.getRunningCount();
-    if (running > 0) {
+    if (processManager.getRunningCount() > 0) {
       e.preventDefault();
-      void dialog
-        .showMessageBox(win, {
-          type: 'warning',
-          buttons: ['Stop All & Quit', 'Cancel'],
-          defaultId: 0,
-          cancelId: 1,
-          title: 'Processes Still Running',
-          message: `${running} service process${running === 1 ? ' is' : 'es are'} still running.`,
-          detail:
-            'Closing Multi-Service Console will stop all running child process trees before exiting.'
-        })
-        .then(async (res) => {
-          if (res.response === 0) {
-            isQuitting = true;
-            await processManager.stopAll(true);
-            for (const popWin of popoutWindows.values()) {
-              if (!popWin.isDestroyed()) popWin.destroy();
-            }
-            if (!win.isDestroyed()) win.destroy();
-            app.quit();
-          }
-        });
+      void confirmStopAndQuit(win);
     } else {
       for (const popWin of popoutWindows.values()) {
         if (!popWin.isDestroyed()) popWin.close();
@@ -286,6 +265,46 @@ function createMainWindow(): BrowserWindow {
   void loadRenderer(win);
   mainWindow = win;
   return win;
+}
+
+let quitPromptOpen = false;
+
+/**
+ * Asks before quitting while services run, then stops every process tree.
+ * Used both when the main window closes and for app-level quit (Cmd+Q on
+ * macOS, which never goes through the window's close prompt first).
+ */
+async function confirmStopAndQuit(parent: BrowserWindow | null): Promise<void> {
+  if (quitPromptOpen) return;
+  quitPromptOpen = true;
+  try {
+    const running = processManager.getRunningCount();
+    const options: Electron.MessageBoxOptions = {
+      type: 'warning',
+      buttons: ['Stop All & Quit', 'Cancel'],
+      defaultId: 0,
+      cancelId: 1,
+      title: 'Processes Still Running',
+      message: `${running} service process${running === 1 ? ' is' : 'es are'} still running.`,
+      detail:
+        'Closing Multi-Service Console will stop all running child process trees before exiting.'
+    };
+    const res =
+      parent && !parent.isDestroyed()
+        ? await dialog.showMessageBox(parent, options)
+        : await dialog.showMessageBox(options);
+    if (res.response !== 0) return;
+
+    isQuitting = true;
+    await processManager.stopAll(true);
+    for (const popWin of popoutWindows.values()) {
+      if (!popWin.isDestroyed()) popWin.destroy();
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy();
+    app.quit();
+  } finally {
+    quitPromptOpen = false;
+  }
 }
 
 function openPopoutWindow(serviceId: string, serviceName?: string): void {
@@ -520,7 +539,25 @@ function registerIpcHandlers(): void {
         });
       }
 
-      return { ok: false, error: 'Unsupported platform for terminal launch' };
+      // macOS: Terminal.app; Linux: the distro's default terminal emulator.
+      const [cmd, args] =
+        process.platform === 'darwin'
+          ? ['open', ['-a', 'Terminal', folderPath]]
+          : ['x-terminal-emulator', []];
+      return new Promise((resolve) => {
+        const term = spawn(cmd, args as string[], {
+          cwd: folderPath,
+          detached: true,
+          stdio: 'ignore'
+        });
+        term.once('spawn', () => {
+          term.unref();
+          resolve({ ok: true });
+        });
+        term.once('error', (err) => {
+          resolve({ ok: false, error: `Could not open a terminal: ${err.message}` });
+        });
+      });
     }
   );
 
@@ -635,9 +672,12 @@ function registerIpcHandlers(): void {
 }
 
 function getCliWorkspaceRoot(): string | null {
-  const args = process.argv.slice(app.isPackaged ? 1 : 2);
+  // Drop flags first (Chromium switches, macOS -psn_...): they can come before
+  // the app path, so slicing by position would pick the app folder itself.
+  const positional = process.argv.filter((a) => !a.startsWith('-'));
+  const args = positional.slice(app.isPackaged ? 1 : 2);
   for (const arg of args) {
-    if (!arg || arg.startsWith('-')) continue;
+    if (!arg || arg === '.') continue;
     try {
       const candidate = path.resolve(arg);
       if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
@@ -660,11 +700,14 @@ app.on('web-contents-created', (_event, contents) => {
   contents.on('will-attach-webview', (event) => event.preventDefault());
 });
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   // The UI needs no camera, notifications, geolocation, etc.
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) =>
     callback(false)
   );
+  // macOS/Linux: give services the PATH, JAVA_HOME, nvm, etc. from the user's
+  // shell profile even when the app was launched from Finder or the Dock.
+  await loadLoginShellEnv();
   processManager = new ProcessManager(getCliWorkspaceRoot());
   registerIpcHandlers();
   createMainWindow();
@@ -676,7 +719,12 @@ app.whenReady().then(() => {
   });
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+  if (!isQuitting && processManager && processManager.getRunningCount() > 0) {
+    event.preventDefault();
+    void confirmStopAndQuit(mainWindow);
+    return;
+  }
   isQuitting = true;
   processManager?.dispose();
 });

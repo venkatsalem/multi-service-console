@@ -21,21 +21,21 @@ When working on multi-service applications, juggling half a dozen terminal tabs�
 - **Drag-and-Drop Reordering:** Drag service cards to keep frequently used processes at the top and less used ones at the bottom; group startup order follows your arrangement.
 - **Clear Status Distinction:** Running, starting, and crashed services stand out with colored accent borders while stopped services stay subtly dimmed.
 - **One-Click Run / Stop / Restart:** Prominent **Start** / **Stop** buttons right on each service card.
-- **Right-Click Context Menu:** Right-click any process card to **Edit Process...** (including **Delete Process**), **Start / Stop / Restart**, **Pop Out Console**, **Show in Explorer**, or **Open Terminal** in that service's working directory.
-- **Multi-Line Commands:** Write multiple commands on separate lines in the **Command** box and they automatically chain with `&&` (e.g. `mvn compile` followed by `mvn spring-boot:run`), with `^` line-continuation and `#` comment support.
+- **Right-Click Context Menu:** Right-click any process card to **Edit Process...** (including **Delete Process**), **Start / Stop / Restart**, **Pop Out Console**, **Show in Explorer** (**Reveal in Finder** on macOS), or **Open Terminal** in that service's working directory.
+- **Multi-Line Commands:** Write multiple commands on separate lines in the **Command** box and they automatically chain with `&&` (e.g. `mvn compile` followed by `mvn spring-boot:run`), with line continuation (`^` on Windows, `\` on macOS/Linux) and `#` comment support.
 - **Live PID & Port Tracking:** Displays shell and child PIDs (click to copy), live listening TCP ports, uptime, unread error badges, and a 1-click **Kill Port** button to clear stuck ports.
-- **Reliable Process Tree Cleanup:** Stops full Windows process trees (`taskkill /T /F` + direct child/port PID cleanup) so background `java.exe` / `node.exe` processes do not linger.
+- **Reliable Process Tree Cleanup:** Stops the whole process tree so background `java` / `node` processes do not linger: on Windows via `taskkill /T /F` plus child/port PID cleanup, on macOS and Linux by signalling the service's process group (`SIGTERM`, then `SIGKILL`).
 
 ### IntelliJ-Style Console Viewer
 - **Virtualized 60fps Viewport:** Handles up to 25,000 buffered log lines per service with ANSI color rendering, optional timestamps (hidden by default; toggle with **Time**), and soft line wrapping (**Wrap**).
 - **Smart Auto-Scroll & Scroll Lock:** Follows the latest output automatically, pauses when you scroll up to inspect an error (with a floating **Jump to Bottom** button), or locks explicitly via **Auto-Scroll / Scroll Locked**.
-- **Find & Grep Filter (`Ctrl+F`):** Search with Match Case (`Aa`), Regular Expressions (`.*`), Prev/Next match navigation, match counter, and **Filter Only** (grep) mode.
+- **Find & Grep Filter (`Ctrl+F` / `⌘F`):** Search with Match Case (`Aa`), Regular Expressions (`.*`), Prev/Next match navigation, match counter, and **Filter Only** (grep) mode.
 - **Level Filtering & Error Helpers:** Filter by `All`, `Errors`, or `Warn+Err`, jump between error blocks (`Prev Err` / `Next Err`), or copy error stack traces in one click via **Copy Last Error** and **Copy Errors**.
-- **Clean Selection & Right-Click Copy:** Line numbers and timestamps are excluded from text selection—select any log text and press `Ctrl+C` or right-click for **Copy**, **Copy Lines** (copies all full lines touched by your selection), **Copy Error Block**, **Find in Console**, or **Clear Console**.
+- **Clean Selection & Right-Click Copy:** Line numbers and timestamps are excluded from text selection—select any log text and press `Ctrl+C` (`⌘C` on macOS) or right-click for **Copy**, **Copy Lines** (copies all full lines touched by your selection), **Copy Error Block**, **Find in Console**, or **Clear Console**.
 - **Pop-Out Windows:** Detach any service console into a separate larger window for multi-monitor debugging.
 
 ### Global & Workspace Configuration
-- **Global Profile:** Stores personal services in `%APPDATA%\multi-service-console\services.json`.
+- **Global Profile:** Stores personal services in `services.json` in the app's data folder: `%APPDATA%\multi-service-console\` on Windows, `~/Library/Application Support/multi-service-console/` on macOS, `~/.config/multi-service-console/` on Linux.
 - **Workspace Mode (`multi-service-console.json`):** Open any project folder to store services directly in `<workspace>\multi-service-console.json` with automatic relative `cwd` paths (Git-friendly for sharing with teammates), or pass a workspace path as a CLI argument on launch.
 - **Workspace Scanner:** Scan a folder up to 3 levels deep to auto-discover `package.json` scripts, Maven (`pom.xml`), Gradle (`build.gradle`), `docker-compose.yml`, and Django (`manage.py`) services.
 - **JSON Import / Export & Themes:** Export or import service lists as JSON and switch between **System**, **Light**, and **Dark** themes.
@@ -45,7 +45,7 @@ When working on multi-service applications, juggling half a dozen terminal tabs�
 ## Getting Started
 
 ### Prerequisites
-- [Node.js](https://nodejs.org/) (v18+ recommended)
+- [Node.js](https://nodejs.org/) (v20+ recommended)
 - npm (included with Node.js)
 
 ### Run From Source
@@ -63,13 +63,17 @@ For hot-reload development (Vite dev server + Electron):
 npm run dev
 ```
 
-### Build Windows `.exe` & Create Shortcuts
+### Package the App
 
-Package a standalone Windows executable under `release/`:
+`npm run package` builds an app for the OS you are running on, under `release/`. You can also target a platform explicitly:
 
 ```bash
-npm run package
+npm run package:win              # release/Multi-Service Console-win32-x64/Multi-Service Console.exe
+npm run package:mac              # release/Multi-Service Console-darwin-<arch>/Multi-Service Console.app (build on a Mac)
+npm run package -- --arch=arm64  # override the CPU architecture
 ```
+
+### Windows Shortcuts
 
 Create Windows **Desktop** and **Start Menu** shortcuts (automatically packages the `.exe` if not built yet):
 
@@ -84,6 +88,12 @@ npm run shortcut -- --build      # Force rebuild before updating shortcuts
 npm run shortcut -- --desktop    # Desktop shortcut only
 npm run shortcut -- --startmenu  # Start Menu shortcut only
 ```
+
+### macOS
+
+Drag `Multi-Service Console.app` into `/Applications`. The app is unsigned by default, so the first launch needs right-click → **Open**. To sign and notarize, set `MACOS_SIGN_IDENTITY` (and `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` for notarization) before running `npm run package:mac`.
+
+Services run through `/bin/sh` with the environment of your login shell (`PATH`, `JAVA_HOME`, nvm, SDKMAN, …), so commands work the same as in Terminal even when the app is launched from Finder or the Dock. In multi-line commands, end a line with `\` to continue it (Windows uses `^`).
 
 ---
 
@@ -128,7 +138,8 @@ multi-service-console/
 ├── electron/
 │   ├── main.ts              # Electron windows, IPC handlers, dialogs, pop-outs
 │   ├── preload.ts           # Typed contextBridge API
-│   ├── processManager.ts    # Child process lifecycle, Windows tree kill, log buffer
+│   ├── processManager.ts    # Child process lifecycle, process-tree kill, PID/port tracking, log buffer
+│   ├── shellEnv.ts          # Loads the login-shell environment on macOS/Linux
 │   ├── ansiParser.ts        # ANSI SGR parser & log/stack-trace classifier
 │   └── workspaceScanner.ts  # Auto-discovery for Maven/Gradle/Node/Docker/Python
 ├── shared/
@@ -144,6 +155,7 @@ multi-service-console/
 └── scripts/
     ├── package.mjs          # @electron/packager build script
     └── create-shortcut.mjs  # Windows Desktop & Start Menu shortcut generator
+                             # (package.mjs builds Windows, macOS and Linux apps)
 ```
 
 ---

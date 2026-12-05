@@ -21,6 +21,7 @@ import {
   X
 } from 'lucide-react';
 import { ServiceConfig, ServiceSnapshot } from '../../shared/types';
+import { revealInFileManagerLabel } from '../utils/platform';
 
 interface ProcessSidebarProps {
   services: ServiceSnapshot[];
@@ -636,7 +637,7 @@ export const ProcessSidebar: React.FC<ProcessSidebarProps> = ({
             }}
           >
             <FolderOpen size={14} />
-            <span>Show in Explorer</span>
+            <span>{revealInFileManagerLabel}</span>
           </button>
 
           <button

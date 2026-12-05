@@ -8,11 +8,10 @@ const rootDir = path.resolve(__dirname, '..');
 const exePath = path.join(
   rootDir,
   'release',
-  'Multi-Service Console-win32-x64',
+  `Multi-Service Console-win32-${process.arch}`,
   'Multi-Service Console.exe'
 );
 const workingDir = path.dirname(exePath);
-const iconPath = path.join(rootDir, 'assets', 'icon.ico');
 
 const args = new Set(process.argv.slice(2));
 const forceBuild = args.has('--build');
@@ -22,16 +21,29 @@ const createDesktop = !startMenuOnly || desktopOnly;
 const createStartMenu = !desktopOnly || startMenuOnly;
 
 if (process.platform !== 'win32') {
-  console.error('Shortcuts are currently supported on Windows only.');
+  console.error(
+    'Shortcuts are created on Windows only. On macOS, drag ' +
+      '"release/Multi-Service Console-darwin-<arch>/Multi-Service Console.app" into /Applications.'
+  );
   process.exit(1);
 }
 
 if (forceBuild || !fs.existsSync(exePath)) {
   console.log('Packaging Multi-Service Console.exe...');
-  execFileSync('npm.cmd', ['run', 'package'], {
-    cwd: rootDir,
-    stdio: 'inherit'
-  });
+  // Spawning npm.cmd directly fails with EINVAL on current Node versions, so
+  // run npm's JS entry point through node when npm provides it.
+  if (process.env.npm_execpath) {
+    execFileSync(process.execPath, [process.env.npm_execpath, 'run', 'package'], {
+      cwd: rootDir,
+      stdio: 'inherit'
+    });
+  } else {
+    execFileSync('npm.cmd', ['run', 'package'], {
+      cwd: rootDir,
+      stdio: 'inherit',
+      shell: true
+    });
+  }
 }
 
 if (!fs.existsSync(exePath)) {
@@ -39,9 +51,7 @@ if (!fs.existsSync(exePath)) {
   process.exit(1);
 }
 
-const iconLocation = fs.existsSync(iconPath)
-  ? `${exePath},0`
-  : `${exePath},0`;
+const iconLocation = `${exePath},0`;
 
 const psLines = [
   '$shell = New-Object -ComObject WScript.Shell',

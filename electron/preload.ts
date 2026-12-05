@@ -13,6 +13,8 @@ import {
 } from '../shared/types';
 
 export interface MultiServiceConsoleApi {
+  /** Node's process.platform: 'win32' | 'darwin' | 'linux' | ... */
+  platform: NodeJS.Platform;
   bootstrap: () => Promise<AppBootstrapData>;
   switchToGlobal: () => Promise<WorkspaceSwitchResult>;
   openWorkspace: (folderPath?: string) => Promise<WorkspaceSwitchResult | null>;
@@ -72,6 +74,7 @@ export interface MultiServiceConsoleApi {
 }
 
 const api: MultiServiceConsoleApi = {
+  platform: process.platform,
   bootstrap: () => ipcRenderer.invoke('app:bootstrap'),
   switchToGlobal: () => ipcRenderer.invoke('storage:switchToGlobal'),
   openWorkspace: (folderPath) =>

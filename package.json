@@ -13,6 +13,8 @@
     "dev": "concurrently -k \"vite\" \"wait-on tcp:5174 && tsc -p tsconfig.electron.json && electron .\"",
     "build": "tsc -p tsconfig.json && vite build && tsc -p tsconfig.electron.json",
     "package": "npm run build && node scripts/package.mjs",
+    "package:win": "npm run build && node scripts/package.mjs --platform=win32",
+    "package:mac": "npm run build && node scripts/package.mjs --platform=darwin",
     "shortcut": "node scripts/create-shortcut.mjs",
     "start": "npm run build && electron ."
   },

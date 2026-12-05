@@ -31,6 +31,7 @@ import {
   X
 } from 'lucide-react';
 import { LogLine, ServiceSnapshot } from '../../shared/types';
+import { shortcutLabel } from '../utils/platform';
 
 interface ConsolePaneProps {
   snapshot: ServiceSnapshot | null;
@@ -543,7 +544,7 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
                   onClick={() => onStop(config.id, isStopping)}
                   title={
                     isStopping
-                      ? 'Force kill process tree (taskkill /T /F)'
+                      ? 'Force kill process tree'
                       : 'Stop process tree'
                   }
                 >
@@ -738,7 +739,7 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
                 return next;
               });
             }}
-            title="Find in console (Ctrl+F)"
+            title={`Find in console (${shortcutLabel('F')})`}
           >
             <Search size={13} />
             Find
@@ -990,7 +991,7 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
             >
               <Copy size={14} />
               <span className="context-menu-label">Copy</span>
-              <span className="context-menu-shortcut">Ctrl+C</span>
+              <span className="context-menu-shortcut">{shortcutLabel('C')}</span>
             </button>
 
             {contextMenu.selectedLines.length > 0 && (
@@ -1046,7 +1047,7 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
             >
               <Search size={14} />
               <span className="context-menu-label">Find in Console</span>
-              <span className="context-menu-shortcut">Ctrl+F</span>
+              <span className="context-menu-shortcut">{shortcutLabel('F')}</span>
             </button>
 
             <button

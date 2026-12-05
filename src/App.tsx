@@ -42,6 +42,7 @@ import {
   loadFontPreferences,
   saveAndApplyFontPreferences
 } from './utils/fontPreferences';
+import { fileManagerName, pathsEqual } from './utils/platform';
 
 const MAX_RENDERER_LINES = 25_000;
 
@@ -744,8 +745,7 @@ export const App: React.FC = () => {
                     {storage.recentWorkspaces.map((wsPath) => {
                       const isCurrent =
                         storage.mode === 'workspace' &&
-                        storage.workspaceRoot?.toLowerCase() ===
-                          wsPath.toLowerCase();
+                        pathsEqual(storage.workspaceRoot ?? '', wsPath);
                       const label =
                         wsPath.split(/[/\\]/).filter(Boolean).pop() || wsPath;
                       return (
@@ -873,7 +873,7 @@ export const App: React.FC = () => {
                 onShowInExplorer={async (cwd) => {
                   const res = await window.serviceConsole.showInExplorer(cwd);
                   if (!res.ok) {
-                    showToast(res.error || 'Failed to open Explorer', 'error');
+                    showToast(res.error || `Failed to open ${fileManagerName}`, 'error');
                   }
                 }}
                 onOpenTerminal={async (cwd) => {

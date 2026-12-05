@@ -18,6 +18,21 @@ const SKIP_DIRS = new Set([
 ]);
 
 const MAX_DEPTH = 3;
+const IS_WINDOWS = process.platform === 'win32';
+
+/**
+ * Picks the project's build wrapper for this OS (mvnw.cmd / gradlew.bat on
+ * Windows, ./mvnw / ./gradlew elsewhere), falling back to the global tool.
+ */
+function pickWrapper(
+  fileNames: Set<string>,
+  windowsWrapper: string,
+  unixWrapper: string,
+  globalTool: string
+): string {
+  if (IS_WINDOWS) return fileNames.has(windowsWrapper) ? windowsWrapper : globalTool;
+  return fileNames.has(unixWrapper) ? `./${unixWrapper}` : globalTool;
+}
 
 export function scanFolderForServices(
   rootFolder: string
@@ -98,7 +113,7 @@ export function scanFolderForServices(
         // Ignore read error
       }
       const isSpringBoot = pomText.includes('spring-boot');
-      const mvnCmd = fileNames.has('mvnw.cmd') ? 'mvnw.cmd' : 'mvn';
+      const mvnCmd = pickWrapper(fileNames, 'mvnw.cmd', 'mvnw', 'mvn');
       if (isSpringBoot || depth > 0) {
         candidates.push({
           tempId: `${pomPath}::mvn`,
@@ -121,7 +136,7 @@ export function scanFolderForServices(
         ? 'build.gradle.kts'
         : 'build.gradle';
       const gradlePath = path.join(dir, gradleFile);
-      const gradlew = fileNames.has('gradlew.bat') ? 'gradlew.bat' : 'gradle';
+      const gradlew = pickWrapper(fileNames, 'gradlew.bat', 'gradlew', 'gradle');
       let gradleText = '';
       try {
         gradleText = fs.readFileSync(gradlePath, 'utf8');
@@ -178,7 +193,8 @@ export function scanFolderForServices(
         name: `${folderName} (Django)`,
         group: groupName,
         type: 'python',
-        command: 'python manage.py runserver',
+        // macOS and most Linux distros ship python3 without a "python" alias.
+        command: IS_WINDOWS ? 'python manage.py runserver' : 'python3 manage.py runserver',
         cwd: dir,
         ports: [8000],
         sourceFile: pyPath

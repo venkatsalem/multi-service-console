@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { FolderOpen, Trash2, X } from 'lucide-react';
 import { ServiceConfig, ServiceType } from '../../shared/types';
+import { workingDirPlaceholder } from '../utils/platform';
 
 interface ServiceFormModalProps {
   initial?: ServiceConfig | null;
@@ -209,7 +210,7 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
                 type="text"
                 value={cwd}
                 onChange={(e) => setCwd(e.target.value)}
-                placeholder="D:\Projects\order-service"
+                placeholder={workingDirPlaceholder}
               />
               <button
                 type="button"

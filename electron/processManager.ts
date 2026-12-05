@@ -105,6 +105,25 @@ function createManagedService(config: ServiceConfig): ManagedService {
   };
 }
 
+const IS_WINDOWS = process.platform === 'win32';
+
+/** Path equality the way the OS compares paths by default. */
+function samePath(a: string, b: string): boolean {
+  return IS_WINDOWS || process.platform === 'darwin'
+    ? a.toLowerCase() === b.toLowerCase()
+    : a === b;
+}
+
+/** Signal a whole POSIX process group (the service shell and everything it started). */
+function signalProcessGroup(pid: number, signal: NodeJS.Signals): boolean {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Express absCwd relative to baseDir when it lives inside it; otherwise keep it absolute. */
 function relativizeCwd(absCwd: string, baseDir: string): string {
   const rel = path.relative(baseDir, absCwd);
@@ -229,9 +248,7 @@ export class ProcessManager {
 
   private mergeRecentWorkspaces(list: string[], root: string): string[] {
     const resolved = path.resolve(root);
-    const filtered = list.filter(
-      (item) => item.toLowerCase() !== resolved.toLowerCase()
-    );
+    const filtered = list.filter((item) => !samePath(item, resolved));
     return [resolved, ...filtered].slice(0, MAX_RECENT_WORKSPACES);
   }
 
@@ -464,7 +481,7 @@ export class ProcessManager {
     this.storageState = {
       ...this.storageState,
       recentWorkspaces: this.storageState.recentWorkspaces.filter(
-        (p) => p.toLowerCase() !== resolved.toLowerCase()
+        (p) => !samePath(p, resolved)
       )
     };
     this.saveSettings(this.storageState);
@@ -727,7 +744,10 @@ export class ProcessManager {
       cwd: config.cwd,
       env: mergedEnv,
       shell: true,
-      windowsHide: true
+      windowsHide: true,
+      // POSIX: give the service its own process group so Stop can signal the
+      // shell *and* everything it started (mvn -> java, npm -> node, ...).
+      detached: !IS_WINDOWS
     });
 
     svc.child = child;
@@ -919,12 +939,28 @@ export class ProcessManager {
       return;
     }
 
-    // POSIX fallback
+    // POSIX (macOS / Linux): the service runs in its own process group, so
+    // signalling the group reaches the shell and every process it started.
     if (!childRef) {
+      if (rootPid) signalProcessGroup(rootPid, 'SIGKILL');
+      svc.runtime.pid = null;
+      svc.runtime.childPids = [];
+      svc.runtime.detectedPorts = [];
+      svc.runtime.stoppedAt = Date.now();
       svc.runtime.status = 'stopped';
       this.broadcastRuntime(svc.runtime);
       return;
     }
+
+    const groupPid = childRef.pid ?? rootPid;
+    const sendSignal = (signal: NodeJS.Signals) => {
+      if (groupPid && signalProcessGroup(groupPid, signal)) return;
+      try {
+        childRef.kill(signal);
+      } catch {
+        // Already exited
+      }
+    };
 
     await new Promise<void>((resolve) => {
       let settled = false;
@@ -934,26 +970,25 @@ export class ProcessManager {
         resolve();
       };
       childRef.once('close', done);
-      try {
-        childRef.kill(force ? 'SIGKILL' : 'SIGTERM');
-      } catch {
-        // Ignore
-      }
+      sendSignal(force ? 'SIGKILL' : 'SIGTERM');
       svc.killTimer = setTimeout(() => {
-        if (svc.child === childRef) {
-          try {
-            childRef.kill('SIGKILL');
-          } catch {
-            // Ignore
-          }
-        }
+        // Escalate for anything that ignored SIGTERM (including grandchildren
+        // still holding the output pipes open).
+        if (groupPid) signalProcessGroup(groupPid, 'SIGKILL');
+        if (svc.child === childRef) sendSignal('SIGKILL');
         setTimeout(() => {
           if (svc.child === childRef) {
-            this.finalizeChildExit(svc, 0, 'SIGKILL');
+            try {
+              childRef.stdout?.destroy();
+              childRef.stderr?.destroy();
+            } catch {
+              // Ignore stream destroy errors
+            }
+            this.finalizeChildExit(svc, null, 'SIGKILL');
           }
           done();
-        }, 400);
-      }, 2000);
+        }, 600);
+      }, force ? 500 : 4000);
     });
   }
 
@@ -963,9 +998,24 @@ export class ProcessManager {
     this.startService(serviceId);
   }
 
-  /** Snapshot of all Windows processes, or null if it could not be taken (timeout, parse error). */
+  /** Snapshot of all processes (parent/child links), or null if it could not be taken. */
   private async getProcessTable(): Promise<ProcessTable | null> {
-    if (process.platform !== 'win32') return null;
+    const pairs = IS_WINDOWS
+      ? await this.getWindowsProcessPairs()
+      : await this.getPosixProcessPairs();
+    if (!pairs || pairs.length === 0) return null;
+    const childrenByParent = new Map<number, number[]>();
+    const parentOf = new Map<number, number>();
+    for (const [pid, ppid] of pairs) {
+      parentOf.set(pid, ppid);
+      const arr = childrenByParent.get(ppid) ?? [];
+      arr.push(pid);
+      childrenByParent.set(ppid, arr);
+    }
+    return { childrenByParent, parentOf };
+  }
+
+  private async getWindowsProcessPairs(): Promise<Array<[number, number]> | null> {
     const raw = await execCommand(
       'powershell',
       ['-NoProfile', '-NonInteractive', '-Command', PROCESS_TABLE_PS],
@@ -977,30 +1027,43 @@ export class ProcessManager {
         | Array<{ ProcessId: number; ParentProcessId: number }>
         | { ProcessId: number; ParentProcessId: number };
       const list = Array.isArray(parsed) ? parsed : [parsed];
-      const childrenByParent = new Map<number, number[]>();
-      const parentOf = new Map<number, number>();
+      const pairs: Array<[number, number]> = [];
       for (const item of list) {
         if (
-          !item ||
-          typeof item.ProcessId !== 'number' ||
-          typeof item.ParentProcessId !== 'number'
+          item &&
+          typeof item.ProcessId === 'number' &&
+          typeof item.ParentProcessId === 'number'
         ) {
-          continue;
+          pairs.push([item.ProcessId, item.ParentProcessId]);
         }
-        parentOf.set(item.ProcessId, item.ParentProcessId);
-        const arr = childrenByParent.get(item.ParentProcessId) ?? [];
-        arr.push(item.ProcessId);
-        childrenByParent.set(item.ParentProcessId, arr);
       }
-      return parentOf.size > 0 ? { childrenByParent, parentOf } : null;
+      return pairs;
     } catch {
       return null;
     }
   }
 
-  /** Listening TCP ports (IPv4 and IPv6) per PID, or null if netstat failed. */
+  private async getPosixProcessPairs(): Promise<Array<[number, number]> | null> {
+    const raw = await execCommand('ps', ['-A', '-o', 'pid=,ppid='], PROCESS_TABLE_TIMEOUT_MS);
+    if (!raw) return null;
+    const pairs: Array<[number, number]> = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const [pidRaw, ppidRaw] = line.trim().split(/\s+/);
+      const pid = Number.parseInt(pidRaw ?? '', 10);
+      const ppid = Number.parseInt(ppidRaw ?? '', 10);
+      if (Number.isFinite(pid) && Number.isFinite(ppid)) pairs.push([pid, ppid]);
+    }
+    return pairs;
+  }
+
+  /** Listening TCP ports (IPv4 and IPv6) per PID, or null if the lookup failed. */
   private async getListeningPortsByPid(): Promise<Map<number, Set<number>> | null> {
-    if (process.platform !== 'win32') return null;
+    return IS_WINDOWS
+      ? this.getWindowsListeningPorts()
+      : this.getPosixListeningPorts();
+  }
+
+  private async getWindowsListeningPorts(): Promise<Map<number, Set<number>> | null> {
     const out = await execCommand('netstat', ['-ano']);
     if (out === null) return null;
     const portsByPid = new Map<number, Set<number>>();
@@ -1018,6 +1081,37 @@ export class ProcessManager {
       const set = portsByPid.get(pid) ?? new Set<number>();
       set.add(port);
       portsByPid.set(pid, set);
+    }
+    return portsByPid;
+  }
+
+  /**
+   * macOS / Linux: `lsof -F pn` prints "p<pid>" then one "n<addr>:<port>" line
+   * per listening socket. lsof exits 1 when nothing is listening, which is not
+   * an error for us.
+   */
+  private async getPosixListeningPorts(): Promise<Map<number, Set<number>> | null> {
+    const out = await execCommand(
+      'lsof',
+      ['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pn'],
+      PROCESS_TABLE_TIMEOUT_MS,
+      true
+    );
+    if (out === null) return null;
+    const portsByPid = new Map<number, Set<number>>();
+    let currentPid = -1;
+    for (const line of out.split(/\r?\n/)) {
+      if (line.startsWith('p')) {
+        currentPid = Number.parseInt(line.slice(1), 10);
+      } else if (line.startsWith('n') && currentPid > 0) {
+        const colonIdx = line.lastIndexOf(':');
+        if (colonIdx === -1) continue;
+        const port = Number.parseInt(line.slice(colonIdx + 1), 10);
+        if (!Number.isFinite(port)) continue;
+        const set = portsByPid.get(currentPid) ?? new Set<number>();
+        set.add(port);
+        portsByPid.set(currentPid, set);
+      }
     }
     return portsByPid;
   }
@@ -1060,22 +1154,30 @@ export class ProcessManager {
   }
 
   public async killPort(port: number): Promise<{ killedPids: number[] }> {
-    if (process.platform !== 'win32') return { killedPids: [] };
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
       return { killedPids: [] };
     }
     const portsByPid = await this.getListeningPortsByPid();
     const pids = new Set<number>();
     for (const [pid, ports] of portsByPid ?? []) {
-      // Never target the System process or this app itself.
+      // Never target the System/init process or this app itself.
       if (pid <= 4 || pid === process.pid) continue;
       if (ports.has(port)) pids.add(pid);
     }
 
     const killedPids: number[] = [];
     for (const pid of pids) {
-      const result = await execCommand('taskkill', ['/PID', String(pid), '/T', '/F']);
-      if (result !== null) killedPids.push(pid);
+      if (IS_WINDOWS) {
+        const result = await execCommand('taskkill', ['/PID', String(pid), '/T', '/F']);
+        if (result !== null) killedPids.push(pid);
+      } else {
+        try {
+          process.kill(pid, 'SIGKILL');
+          killedPids.push(pid);
+        } catch {
+          // Already gone, or owned by another user
+        }
+      }
     }
     return { killedPids };
   }
@@ -1213,7 +1315,7 @@ export class ProcessManager {
   }
 
   private async refreshProcessTreeAndPorts(): Promise<void> {
-    if (this.pollInFlight || process.platform !== 'win32') return;
+    if (this.pollInFlight) return;
 
     const activeServices = Array.from(this.services.values()).filter(
       (s) =>
@@ -1307,7 +1409,9 @@ export function normalizeShellCommand(command: string): string {
       continue;
     }
 
-    if (combined.endsWith('^')) {
+    // Line continuation: "^" in cmd.exe (Windows), backslash in POSIX shells.
+    const continuation = IS_WINDOWS ? '^' : '\\';
+    if (combined.endsWith(continuation)) {
       combined = `${combined.slice(0, -1).trimEnd()} ${line}`;
     } else if (
       /(?:&&|\|\||[&;])$/.test(combined) ||
@@ -1325,7 +1429,8 @@ export function normalizeShellCommand(command: string): string {
 function execCommand(
   cmd: string,
   args: string[],
-  timeoutMs = 2500
+  timeoutMs = 2500,
+  allowExitCodeOne = false
 ): Promise<string | null> {
   return new Promise((resolve) => {
     execFile(
@@ -1333,7 +1438,13 @@ function execCommand(
       args,
       { windowsHide: true, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 },
       (err, stdout) => {
-        resolve(err ? null : stdout || '');
+        if (!err) {
+          resolve(stdout || '');
+          return;
+        }
+        // For a non-zero exit, execFile puts the numeric exit code in err.code.
+        const exitCode = (err as unknown as { code?: unknown }).code;
+        resolve(allowExitCodeOne && exitCode === 1 && !err.killed ? stdout || '' : null);
       }
     );
   });
