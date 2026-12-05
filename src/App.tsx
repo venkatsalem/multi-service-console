@@ -322,7 +322,9 @@ export const App: React.FC = () => {
   const handleKillPort = useCallback(
     async (port: number) => {
       const res = await window.serviceConsole.killPort(port);
-      if (res.killedPids.length > 0) {
+      if (res.error) {
+        showToast(res.error, 'error');
+      } else if (res.killedPids.length > 0) {
         showToast(
           `Killed PID ${res.killedPids.join(', ')} on port ${port}`
         );

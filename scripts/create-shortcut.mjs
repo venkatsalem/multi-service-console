@@ -32,7 +32,8 @@ if (forceBuild || !fs.existsSync(exePath)) {
   console.log('Packaging Multi-Service Console.exe...');
   // Spawning npm.cmd directly fails with EINVAL on current Node versions, so
   // run npm's JS entry point through node when npm provides it.
-  if (process.env.npm_execpath) {
+  // npm_execpath can also be a native binary (bun, standalone pnpm.exe).
+  if (process.env.npm_execpath && /\.[cm]?js$/i.test(process.env.npm_execpath)) {
     execFileSync(process.execPath, [process.env.npm_execpath, 'run', 'package'], {
       cwd: rootDir,
       stdio: 'inherit'

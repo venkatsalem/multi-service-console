@@ -25,6 +25,13 @@ const COMMON_UNIX_BIN_DIRS = [
  */
 export async function loadLoginShellEnv(): Promise<void> {
   if (process.platform === 'win32') return;
+  // Started from a terminal (incl. npm run dev): the inherited environment is
+  // already the user's, possibly with deliberate overrides (nvm use, an
+  // exported JAVA_HOME) that the profile defaults must not replace.
+  if (process.env.SHLVL || process.env.TERM) {
+    ensureCommonBinDirs();
+    return;
+  }
 
   const shell =
     process.env.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh');
@@ -59,14 +66,27 @@ export async function loadLoginShellEnv(): Promise<void> {
   });
 
   if (shellEnv) {
-    delete shellEnv.ELECTRON_RUN_AS_NODE;
-    delete shellEnv.ELECTRON_NO_ATTACH_CONSOLE;
+    // Per-process shell state, not configuration.
+    for (const key of [
+      'ELECTRON_RUN_AS_NODE',
+      'ELECTRON_NO_ATTACH_CONSOLE',
+      'PWD',
+      'OLDPWD',
+      'SHLVL',
+      '_'
+    ]) {
+      delete shellEnv[key];
+    }
     for (const [key, value] of Object.entries(shellEnv)) {
       if (typeof value === 'string') process.env[key] = value;
     }
   }
 
-  // Whatever happened above, make sure the usual install locations are on PATH.
+  ensureCommonBinDirs();
+}
+
+/** Appends the usual install locations to PATH if they are missing. */
+function ensureCommonBinDirs(): void {
   const parts = new Set((process.env.PATH ?? '').split(path.delimiter).filter(Boolean));
   for (const dir of COMMON_UNIX_BIN_DIRS) parts.add(dir);
   process.env.PATH = [...parts].join(path.delimiter);

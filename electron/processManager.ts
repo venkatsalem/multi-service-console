@@ -701,6 +701,16 @@ export class ProcessManager {
       return { ...svc.runtime };
     }
 
+    // Starting while the previous instance is still shutting down would cancel
+    // its SIGKILL escalation and race it for the same ports.
+    if (svc.child && svc.runtime.status === 'stopping') {
+      this.appendSystemLine(
+        svc,
+        '[multi-service-console] Still stopping the previous instance; start it again once it has stopped.'
+      );
+      return { ...svc.runtime };
+    }
+
     const { config } = svc;
     if (!fs.existsSync(config.cwd)) {
       svc.runtime.status = 'crashed';
@@ -942,7 +952,8 @@ export class ProcessManager {
     // POSIX (macOS / Linux): the service runs in its own process group, so
     // signalling the group reaches the shell and every process it started.
     if (!childRef) {
-      if (rootPid) signalProcessGroup(rootPid, 'SIGKILL');
+      // No live child handle: the remembered PID may already belong to an
+      // unrelated process, so do not signal it.
       svc.runtime.pid = null;
       svc.runtime.childPids = [];
       svc.runtime.detectedPorts = [];
@@ -971,6 +982,7 @@ export class ProcessManager {
       };
       childRef.once('close', done);
       sendSignal(force ? 'SIGKILL' : 'SIGTERM');
+      if (svc.killTimer) clearTimeout(svc.killTimer);
       svc.killTimer = setTimeout(() => {
         // Escalate for anything that ignored SIGTERM (including grandchildren
         // still holding the output pipes open).
@@ -990,6 +1002,19 @@ export class ProcessManager {
         }, 600);
       }, force ? 500 : 4000);
     });
+  }
+
+  /**
+   * Last-resort synchronous cleanup for when the app is exiting without the
+   * normal quit flow (Ctrl+C in a terminal, SIGTERM/SIGHUP). POSIX services run
+   * in their own process groups and would otherwise outlive the app.
+   */
+  public killAllProcessGroupsSync(): void {
+    if (IS_WINDOWS) return;
+    for (const svc of this.services.values()) {
+      const pid = svc.child?.pid;
+      if (pid) signalProcessGroup(pid, 'SIGKILL');
+    }
   }
 
   public async restartService(serviceId: string): Promise<void> {
@@ -1056,11 +1081,19 @@ export class ProcessManager {
     return pairs;
   }
 
-  /** Listening TCP ports (IPv4 and IPv6) per PID, or null if the lookup failed. */
-  private async getListeningPortsByPid(): Promise<Map<number, Set<number>> | null> {
-    return IS_WINDOWS
-      ? this.getWindowsListeningPorts()
-      : this.getPosixListeningPorts();
+  /**
+   * Listening TCP ports (IPv4 and IPv6) per PID, or null if the lookup failed.
+   * @param onlyPids POSIX only: limit the lookup to these PIDs (much cheaper
+   * than asking lsof about every process on the machine).
+   */
+  private async getListeningPortsByPid(
+    onlyPids?: number[]
+  ): Promise<Map<number, Set<number>> | null> {
+    if (IS_WINDOWS) return this.getWindowsListeningPorts();
+    const fromLsof = await this.getPosixListeningPorts(onlyPids);
+    if (fromLsof) return fromLsof;
+    // Linux without lsof (Arch, minimal installs): fall back to ss.
+    return process.platform === 'linux' ? this.getLinuxSsListeningPorts(onlyPids) : null;
   }
 
   private async getWindowsListeningPorts(): Promise<Map<number, Set<number>> | null> {
@@ -1090,13 +1123,15 @@ export class ProcessManager {
    * per listening socket. lsof exits 1 when nothing is listening, which is not
    * an error for us.
    */
-  private async getPosixListeningPorts(): Promise<Map<number, Set<number>> | null> {
-    const out = await execCommand(
-      'lsof',
-      ['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pn'],
-      PROCESS_TABLE_TIMEOUT_MS,
-      true
-    );
+  private async getPosixListeningPorts(
+    onlyPids?: number[]
+  ): Promise<Map<number, Set<number>> | null> {
+    const args = ['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pn'];
+    if (onlyPids && onlyPids.length > 0) {
+      // -a: AND the selections, so only listening TCP sockets of these PIDs.
+      args.push('-a', '-p', onlyPids.join(','));
+    }
+    const out = await execCommand('lsof', args, PROCESS_TABLE_TIMEOUT_MS, true);
     if (out === null) return null;
     const portsByPid = new Map<number, Set<number>>();
     let currentPid = -1;
@@ -1111,6 +1146,34 @@ export class ProcessManager {
         const set = portsByPid.get(currentPid) ?? new Set<number>();
         set.add(port);
         portsByPid.set(currentPid, set);
+      }
+    }
+    return portsByPid;
+  }
+
+  /**
+   * `ss -Hltnp` lines look like:
+   *   LISTEN 0 511 *:5173 *:* users:(("node",pid=1234,fd=21))
+   */
+  private async getLinuxSsListeningPorts(
+    onlyPids?: number[]
+  ): Promise<Map<number, Set<number>> | null> {
+    const out = await execCommand('ss', ['-Hltnp'], PROCESS_TABLE_TIMEOUT_MS);
+    if (out === null) return null;
+    const wanted = onlyPids && onlyPids.length > 0 ? new Set(onlyPids) : null;
+    const portsByPid = new Map<number, Set<number>>();
+    for (const line of out.split(/\r?\n/)) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 4) continue;
+      const localAddr = parts[3];
+      const port = Number.parseInt(localAddr.slice(localAddr.lastIndexOf(':') + 1), 10);
+      if (!Number.isFinite(port)) continue;
+      for (const m of line.matchAll(/pid=(\d+)/g)) {
+        const pid = Number.parseInt(m[1], 10);
+        if (wanted && !wanted.has(pid)) continue;
+        const set = portsByPid.get(pid) ?? new Set<number>();
+        set.add(port);
+        portsByPid.set(pid, set);
       }
     }
     return portsByPid;
@@ -1153,13 +1216,23 @@ export class ProcessManager {
     await Promise.all(items.map((s) => this.stopService(s.config.id, force)));
   }
 
-  public async killPort(port: number): Promise<{ killedPids: number[] }> {
+  public async killPort(
+    port: number
+  ): Promise<{ killedPids: number[]; error?: string }> {
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
       return { killedPids: [] };
     }
     const portsByPid = await this.getListeningPortsByPid();
+    if (!portsByPid) {
+      return {
+        killedPids: [],
+        error: IS_WINDOWS
+          ? 'Could not list listening ports (netstat failed).'
+          : 'Could not list listening ports: install lsof (or ss on Linux).'
+      };
+    }
     const pids = new Set<number>();
-    for (const [pid, ports] of portsByPid ?? []) {
+    for (const [pid, ports] of portsByPid) {
       // Never target the System/init process or this app itself.
       if (pid <= 4 || pid === process.pid) continue;
       if (ports.has(port)) pids.add(pid);
@@ -1329,10 +1402,21 @@ export class ProcessManager {
     this.pollInFlight = true;
 
     try {
-      const [table, portsByPid] = await Promise.all([
-        this.getProcessTable(),
-        this.getListeningPortsByPid()
-      ]);
+      // Windows: netstat lists everything anyway, so run both lookups in
+      // parallel. POSIX: build our PID list first so lsof only scans those.
+      const windowsPorts = IS_WINDOWS ? this.getListeningPortsByPid() : null;
+      const table = await this.getProcessTable();
+      const ourPids: number[] = [];
+      for (const svc of activeServices) {
+        const rootPid = svc.runtime.pid;
+        if (!rootPid) continue;
+        ourPids.push(rootPid);
+        if (table) ourPids.push(...collectDescendants(table, rootPid));
+        else ourPids.push(...svc.runtime.childPids);
+      }
+      const portsByPid = windowsPorts
+        ? await windowsPorts
+        : await this.getListeningPortsByPid(ourPids);
 
       for (const svc of activeServices) {
         if (svc.stopRequested || !svc.child) continue;

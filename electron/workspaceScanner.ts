@@ -22,7 +22,9 @@ const IS_WINDOWS = process.platform === 'win32';
 
 /**
  * Picks the project's build wrapper for this OS (mvnw.cmd / gradlew.bat on
- * Windows, ./mvnw / ./gradlew elsewhere), falling back to the global tool.
+ * Windows, `sh ./mvnw` / `sh ./gradlew` elsewhere — run through sh so a wrapper
+ * checked out without its executable bit still works), falling back to the
+ * global tool.
  */
 function pickWrapper(
   fileNames: Set<string>,
@@ -31,7 +33,7 @@ function pickWrapper(
   globalTool: string
 ): string {
   if (IS_WINDOWS) return fileNames.has(windowsWrapper) ? windowsWrapper : globalTool;
-  return fileNames.has(unixWrapper) ? `./${unixWrapper}` : globalTool;
+  return fileNames.has(unixWrapper) ? `sh ./${unixWrapper}` : globalTool;
 }
 
 export function scanFolderForServices(

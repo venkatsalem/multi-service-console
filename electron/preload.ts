@@ -42,7 +42,7 @@ export interface MultiServiceConsoleApi {
   stopGroup: (groupName: string) => Promise<void>;
   startAll: () => Promise<void>;
   stopAll: (force?: boolean) => Promise<void>;
-  killPort: (port: number) => Promise<{ killedPids: number[] }>;
+  killPort: (port: number) => Promise<{ killedPids: number[]; error?: string }>;
   openPopout: (serviceId: string, serviceName?: string) => Promise<void>;
   showInExplorer: (
     folderPath: string

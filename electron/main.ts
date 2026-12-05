@@ -10,7 +10,7 @@ import {
   session,
   shell
 } from 'electron';
-import { spawn } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import fs from 'fs';
 import net from 'net';
 import path from 'path';
@@ -34,6 +34,9 @@ const windowPopoutServiceMap = new Map<number, string>();
 let mainWindow: BrowserWindow | null = null;
 let processManager: ProcessManager;
 let isQuitting = false;
+// Resolves once the login-shell environment is loaded (macOS/Linux). Services
+// must not be spawned before then, but the window does not wait for it.
+let shellEnvReady: Promise<void> = Promise.resolve();
 
 // The renderer can run arbitrary shell commands through IPC, so only our own
 // pages may load in app windows or call IPC handlers.
@@ -430,31 +433,37 @@ function registerIpcHandlers(): void {
     ) => processManager.reorderService(draggedId, targetId, position)
   );
 
-  handle('process:start', (_e, serviceId: string) =>
-    processManager.startService(serviceId)
-  );
+  handle('process:start', async (_e, serviceId: string) => {
+    await shellEnvReady;
+    return processManager.startService(serviceId);
+  });
 
   handle('process:stop', (_e, serviceId: string, force?: boolean) =>
     processManager.stopService(serviceId, Boolean(force))
   );
 
-  handle('process:restart', (_e, serviceId: string) =>
-    processManager.restartService(serviceId)
-  );
+  handle('process:restart', async (_e, serviceId: string) => {
+    await shellEnvReady;
+    return processManager.restartService(serviceId);
+  });
 
   handle('process:clearLogs', (_e, serviceId: string) =>
     processManager.clearLogs(serviceId)
   );
 
-  handle('process:startGroup', (_e, groupName: string) =>
-    processManager.startGroup(groupName)
-  );
+  handle('process:startGroup', async (_e, groupName: string) => {
+    await shellEnvReady;
+    return processManager.startGroup(groupName);
+  });
 
   handle('process:stopGroup', (_e, groupName: string) =>
     processManager.stopGroup(groupName)
   );
 
-  handle('process:startAll', () => processManager.startAll());
+  handle('process:startAll', async () => {
+    await shellEnvReady;
+    return processManager.startAll();
+  });
 
   handle('process:stopAll', (_e, force?: boolean) =>
     processManager.stopAll(Boolean(force))
@@ -539,25 +548,44 @@ function registerIpcHandlers(): void {
         });
       }
 
-      // macOS: Terminal.app; Linux: the distro's default terminal emulator.
-      const [cmd, args] =
-        process.platform === 'darwin'
-          ? ['open', ['-a', 'Terminal', folderPath]]
-          : ['x-terminal-emulator', []];
-      return new Promise((resolve) => {
-        const term = spawn(cmd, args as string[], {
-          cwd: folderPath,
-          detached: true,
-          stdio: 'ignore'
+      if (process.platform === 'darwin') {
+        // `open` exits non-zero if Terminal cannot be launched, so wait for it.
+        return new Promise((resolve) => {
+          execFile('open', ['-a', 'Terminal', folderPath], (err) => {
+            resolve(
+              err
+                ? { ok: false, error: `Could not open Terminal: ${err.message}` }
+                : { ok: true }
+            );
+          });
         });
-        term.once('spawn', () => {
-          term.unref();
-          resolve({ ok: true });
+      }
+
+      // Linux: try the common terminal emulators in turn.
+      const candidates: Array<[string, string[]]> = [
+        ['x-terminal-emulator', []],
+        ['xdg-terminal-exec', []],
+        ['gnome-terminal', [`--working-directory=${folderPath}`]],
+        ['konsole', ['--workdir', folderPath]],
+        ['xfce4-terminal', [`--working-directory=${folderPath}`]],
+        ['xterm', []]
+      ];
+      for (const [cmd, args] of candidates) {
+        const started = await new Promise<boolean>((resolve) => {
+          const term = spawn(cmd, args, {
+            cwd: folderPath,
+            detached: true,
+            stdio: 'ignore'
+          });
+          term.once('spawn', () => {
+            term.unref();
+            resolve(true);
+          });
+          term.once('error', () => resolve(false));
         });
-        term.once('error', (err) => {
-          resolve({ ok: false, error: `Could not open a terminal: ${err.message}` });
-        });
-      });
+        if (started) return { ok: true };
+      }
+      return { ok: false, error: 'No terminal emulator found.' };
     }
   );
 
@@ -677,7 +705,7 @@ function getCliWorkspaceRoot(): string | null {
   const positional = process.argv.filter((a) => !a.startsWith('-'));
   const args = positional.slice(app.isPackaged ? 1 : 2);
   for (const arg of args) {
-    if (!arg || arg === '.') continue;
+    if (!arg) continue;
     try {
       const candidate = path.resolve(arg);
       if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
@@ -707,7 +735,8 @@ app.whenReady().then(async () => {
   );
   // macOS/Linux: give services the PATH, JAVA_HOME, nvm, etc. from the user's
   // shell profile even when the app was launched from Finder or the Dock.
-  await loadLoginShellEnv();
+  // Loaded in the background; start handlers wait for it.
+  shellEnvReady = loadLoginShellEnv().catch(() => undefined);
   processManager = new ProcessManager(getCliWorkspaceRoot());
   registerIpcHandlers();
   createMainWindow();
@@ -728,6 +757,19 @@ app.on('before-quit', (event) => {
   isQuitting = true;
   processManager?.dispose();
 });
+
+// POSIX services run in their own process groups, so they no longer die with
+// the app's terminal session. If the app is told to exit outside the normal
+// quit flow (Ctrl+C in a terminal, SIGTERM, a closed terminal), kill them first.
+if (process.platform !== 'win32') {
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+    process.on(signal, () => {
+      processManager?.killAllProcessGroupsSync();
+      app.exit(0);
+    });
+  }
+  process.on('exit', () => processManager?.killAllProcessGroupsSync());
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
