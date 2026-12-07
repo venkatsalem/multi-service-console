@@ -1,4 +1,4 @@
-import type { MultiServiceConsoleApi } from '../electron/preload';
+import type { MultiServiceConsoleApi } from '../shared/api';
 
 declare global {
   interface Window {

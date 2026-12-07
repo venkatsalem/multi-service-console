@@ -7,17 +7,17 @@ export interface FontPreferences {
 
 export const UI_FONT_PRESETS: Array<{ label: string; value: string }> = [
   {
-    label: 'Google Sans (Default)',
+    label: 'System Default (Default)',
+    value: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
+  },
+  {
+    label: 'Google Sans',
     value:
       "'Google Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
   },
   {
     label: 'Segoe UI (Windows)',
     value: "'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif"
-  },
-  {
-    label: 'System Default',
-    value: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
   },
   {
     label: 'Verdana',
@@ -59,11 +59,11 @@ export const DEFAULT_FONT_PREFERENCES: FontPreferences = {
   consoleFontSize: 12.5
 };
 
-const STORAGE_KEY = 'msc.fontPreferences';
+export const FONT_PREFERENCES_STORAGE_KEY = 'msc.fontPreferences.v2';
 
 export function loadFontPreferences(): FontPreferences {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(FONT_PREFERENCES_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_FONT_PREFERENCES };
     const parsed = JSON.parse(raw) as Partial<FontPreferences>;
     return {
@@ -93,15 +93,19 @@ export function loadFontPreferences(): FontPreferences {
   }
 }
 
-export function saveAndApplyFontPreferences(prefs: FontPreferences): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
-  } catch {
-    // Ignore storage error
-  }
+export function applyFontPreferences(prefs: FontPreferences): void {
   const root = document.documentElement;
   root.style.setProperty('--font-ui', prefs.uiFont);
   root.style.setProperty('--font-ui-size', `${prefs.uiFontSize}px`);
   root.style.setProperty('--font-mono', prefs.consoleFont);
   root.style.setProperty('--font-console-size', `${prefs.consoleFontSize}px`);
+}
+
+export function saveAndApplyFontPreferences(prefs: FontPreferences): void {
+  try {
+    localStorage.setItem(FONT_PREFERENCES_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage error
+  }
+  applyFontPreferences(prefs);
 }

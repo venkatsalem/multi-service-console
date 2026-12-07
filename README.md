@@ -6,7 +6,7 @@
 
 An IntelliJ-inspired desktop process launcher and live console log viewer for running multiple microservices, frontend dev servers, databases, and messaging infrastructure (Java / Spring Boot, Node.js, Kafka, Docker Compose, Python, or custom shell commands) from a single window.
 
-Built with **Electron**, **React**, **TypeScript**, and **Vite**.
+Built with **Tauri v2**, **Rust**, **React**, **TypeScript**, and **Vite**.
 
 ---
 
@@ -46,7 +46,9 @@ When working on multi-service applications, juggling half a dozen terminal tabsâ
 
 ### Prerequisites
 - [Node.js](https://nodejs.org/) (v20+ recommended)
-- npm (included with Node.js)
+- [Rust](https://rustup.rs/) (`rustup` / `cargo` stable)
+  - **Windows:** Microsoft Visual Studio C++ Build Tools (Desktop development with C++) & WebView2 Runtime
+  - **macOS:** Xcode Command Line Tools (`xcode-select --install`)
 
 ### Run From Source
 
@@ -54,44 +56,45 @@ When working on multi-service applications, juggling half a dozen terminal tabsâ
 git clone https://github.com/venkatsalem/multi-service-console.git
 cd multi-service-console
 npm install
-npm start
+npm run tauri dev
 ```
 
-For hot-reload development (Vite dev server + Electron):
+For frontend-only Vite hot-reload:
 
 ```bash
 npm run dev
 ```
 
-### Package the App
-
-`npm run package` builds an app for the OS you are running on, under `release/`. You can also target a platform explicitly:
+### Build Production Bundle
 
 ```bash
-npm run package:win              # release/Multi-Service Console-win32-x64/Multi-Service Console.exe
-npm run package:mac              # release/Multi-Service Console-darwin-<arch>/Multi-Service Console.app (build on a Mac)
-npm run package -- --arch=arm64  # override the CPU architecture
+npm run tauri build
 ```
 
-### Windows Shortcuts
+Builds the native release executable and platform installer/app bundle under `src-tauri/target/release/`.
 
-Create Windows **Desktop** and **Start Menu** shortcuts (automatically packages the `.exe` if not built yet):
+### Desktop Shortcuts & Clean Build (Windows & macOS)
+
+Create desktop and app-menu shortcuts (automatically runs a Tauri release build if not built yet):
 
 ```bash
-npm run shortcut
+npm run shortcut                   # Desktop + Start Menu (Windows) or /Applications + Desktop alias (macOS)
+npm run shortcut -- --build        # Force rebuild before creating/updating shortcuts
+npm run shortcut -- --desktop      # Desktop shortcut/alias only
+npm run shortcut -- --startmenu    # Start Menu shortcut only (Windows)
+npm run shortcut -- --applications # Install into /Applications only (macOS)
 ```
 
-Optional flags:
+Clean build artifacts:
 
 ```bash
-npm run shortcut -- --build      # Force rebuild before updating shortcuts
-npm run shortcut -- --desktop    # Desktop shortcut only
-npm run shortcut -- --startmenu  # Start Menu shortcut only
+npm run clean                      # Remove dist and Rust build artifacts (src-tauri/target)
+npm run clean -- --keep-rust       # Remove dist/ bundles while keeping Rust target cache
 ```
 
-### macOS
+### macOS Notes
 
-Drag `Multi-Service Console.app` into `/Applications`. The app is unsigned by default, so the first launch needs right-click â†’ **Open**. To sign and notarize, set `MACOS_SIGN_IDENTITY` (and `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` for notarization) before running `npm run package:mac`.
+The `.app` bundle built locally under `src-tauri/target/release/bundle/macos/Multi-Service Console.app` is unsigned by default, so the first launch may require right-click â†’ **Open**.
 
 Services run through `/bin/sh` with the environment of your login shell (`PATH`, `JAVA_HOME`, nvm, SDKMAN, â€¦), so commands work the same as in Terminal even when the app is launched from Finder or the Dock. In multi-line commands, end a line with `\` to continue it (Windows uses `^`).
 

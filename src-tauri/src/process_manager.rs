@@ -1,0 +1,2381 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+use once_cell_helper::LazyEnv;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+
+use crate::ansi_parser::{classify_log_level, is_stack_trace_continuation, parse_ansi_line};
+use crate::shell_ops::{
+    backup_unreadable_file, load_login_shell_env, normalize_shell_command, write_file_atomic,
+};
+use crate::types::{
+    ConfigStorageState, KillPortResult, LogBatchEvent, LogClearedEvent, LogLevel, LogLine,
+    LogStream, ServiceConfig, ServiceRuntimeState, ServiceSnapshot, ServiceStatus, ServiceType,
+    StorageMode, UpsertServiceInput, WorkspaceSwitchResult,
+};
+
+mod once_cell_helper {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    pub struct LazyEnv(OnceLock<HashMap<String, String>>);
+
+    impl LazyEnv {
+        pub const fn new() -> Self {
+            Self(OnceLock::new())
+        }
+
+        pub fn get(&self, loader: fn() -> HashMap<String, String>) -> &HashMap<String, String> {
+            self.0.get_or_init(loader)
+        }
+    }
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const MAX_LOG_LINES: usize = 25_000;
+const LOG_TRIM_CHUNK: usize = 1_000;
+const BATCH_FLUSH_MS: u64 = 60;
+const PROCESS_POLL_MS: u64 = 3000;
+const WORKSPACE_CONFIG_FILENAME: &str = "multi-service-console.json";
+const MAX_RECENT_WORKSPACES: usize = 10;
+const PROCESS_TABLE_PS: &str = "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress";
+
+static NEXT_GLOBAL_LINE_SEQ: AtomicU64 = AtomicU64::new(1);
+static SHELL_ENV_CACHE: LazyEnv = LazyEnv::new();
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppSettingsFile {
+    mode: StorageMode,
+    workspace_root: Option<String>,
+    recent_workspaces: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredConfigFileObject {
+    #[serde(default = "default_version")]
+    version: u32,
+    #[serde(default)]
+    services: Vec<ServiceConfig>,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+#[derive(Clone)]
+struct ExitSignal {
+    state: Arc<(Mutex<Option<Option<i32>>>, Condvar)>,
+}
+
+impl ExitSignal {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((Mutex::new(None), Condvar::new())),
+        }
+    }
+
+    fn notify_exit(&self, code: Option<i32>) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(code);
+            cvar.notify_all();
+        }
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.state;
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        if guard.is_some() {
+            return true;
+        }
+        let Ok((after, _)) = cvar.wait_timeout_while(guard, timeout, |st| st.is_none()) else {
+            return false;
+        };
+        after.is_some()
+    }
+}
+
+struct ManagedService {
+    config: ServiceConfig,
+    runtime: ServiceRuntimeState,
+    generation: u64,
+    active_run: bool,
+    exit_signal: Option<ExitSignal>,
+    logs: Vec<LogLine>,
+    next_line_id: u64,
+    next_error_block_id: u64,
+    active_error_block_id: Option<u64>,
+    last_error_at: u64,
+    pending_batch: Vec<LogLine>,
+    stop_requested: bool,
+    ready_regex: Option<Regex>,
+}
+
+impl ManagedService {
+    fn new(config: ServiceConfig) -> Self {
+        let id = config.id.clone();
+        let ready_regex = compile_ready_regex(config.ready_pattern.as_deref());
+        Self {
+            config,
+            runtime: create_initial_runtime(&id),
+            generation: 0,
+            active_run: false,
+            exit_signal: None,
+            logs: Vec::new(),
+            next_line_id: 1,
+            next_error_block_id: 1,
+            active_error_block_id: None,
+            last_error_at: 0,
+            pending_batch: Vec::new(),
+            stop_requested: false,
+            ready_regex,
+        }
+    }
+}
+
+struct ProcessManagerInner {
+    services: Vec<ManagedService>,
+    config_save_blocked: bool,
+    global_config_path: PathBuf,
+    settings_path: PathBuf,
+    storage_state: ConfigStorageState,
+}
+
+pub struct ProcessManager {
+    inner: Arc<Mutex<ProcessManagerInner>>,
+    app_handle: Arc<Mutex<Option<AppHandle>>>,
+    shutdown: Arc<AtomicBool>,
+    poll_kick: Arc<(Mutex<bool>, Condvar)>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn new_uuid_v4() -> String {
+    let b: [u8; 16] = rand::random();
+    let b6 = (b[6] & 0x0f) | 0x40;
+    let b8 = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b6, b[7], b8, b[9], b[10], b[11], b[12], b[13], b[14],
+        b[15]
+    )
+}
+
+fn create_initial_runtime(service_id: &str) -> ServiceRuntimeState {
+    ServiceRuntimeState {
+        service_id: service_id.to_owned(),
+        status: ServiceStatus::Stopped,
+        pid: None,
+        child_pids: Vec::new(),
+        detected_ports: Vec::new(),
+        started_at: None,
+        stopped_at: None,
+        exit_code: None,
+        error_count: 0,
+        warn_count: 0,
+        line_count: 0,
+    }
+}
+
+fn compile_ready_regex(pattern: Option<&str>) -> Option<Regex> {
+    let pat = pattern?.trim();
+    if pat.is_empty() {
+        return None;
+    }
+    Regex::new(&format!("(?i){}", pat))
+        .ok()
+        .or_else(|| Regex::new(pat).ok())
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) || cfg!(target_os = "macos") {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn resolve_abs(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        normalize_components(p)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        normalize_components(&cwd.join(p))
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn normalize_components(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(comp);
+                }
+            }
+            _ => out.push(comp),
+        }
+    }
+    out
+}
+
+fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
+    let from_n = normalize_components(from);
+    let to_n = normalize_components(to);
+    let from_comps: Vec<Component<'_>> = from_n.components().collect();
+    let to_comps: Vec<Component<'_>> = to_n.components().collect();
+
+    if let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) =
+        (from_comps.first(), to_comps.first())
+    {
+        if a.as_os_str().to_string_lossy().to_lowercase()
+            != b.as_os_str().to_string_lossy().to_lowercase()
+        {
+            return None;
+        }
+    }
+
+    let mut common = 0usize;
+    while common < from_comps.len() && common < to_comps.len() {
+        let eq = if cfg!(windows) || cfg!(target_os = "macos") {
+            from_comps[common]
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&to_comps[common].as_os_str().to_string_lossy())
+        } else {
+            from_comps[common] == to_comps[common]
+        };
+        if !eq {
+            break;
+        }
+        common += 1;
+    }
+
+    let mut rel = PathBuf::new();
+    for _ in common..from_comps.len() {
+        rel.push("..");
+    }
+    for c in &to_comps[common..] {
+        rel.push(c.as_os_str());
+    }
+    Some(rel)
+}
+
+fn relativize_cwd(abs_cwd: &str, base_dir: &str) -> String {
+    let abs_pb = Path::new(abs_cwd);
+    let base_pb = Path::new(base_dir);
+    let Some(rel) = relative_path(base_pb, abs_pb) else {
+        return abs_cwd.to_owned();
+    };
+    let s = rel.to_string_lossy().replace('\\', "/");
+    if s.is_empty() || s == "." {
+        ".".to_owned()
+    } else if !s.starts_with("..") && !rel.is_absolute() {
+        format!("./{}", s)
+    } else {
+        abs_cwd.to_owned()
+    }
+}
+
+fn merge_recent_workspaces(list: &[String], root: &str) -> Vec<String> {
+    let mut out = vec![root.to_owned()];
+    for item in list {
+        if !same_path(item, root) {
+            out.push(item.clone());
+        }
+        if out.len() >= MAX_RECENT_WORKSPACES {
+            break;
+        }
+    }
+    out
+}
+
+fn legacy_electron_data_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(base) = dirs::data_dir() {
+        out.push(base.join("multi-service-console"));
+        out.push(base.join("Multi-Service Console"));
+    }
+    out
+}
+
+fn maybe_migrate_electron_files(app_data_dir: &Path) {
+    let _ = fs::create_dir_all(app_data_dir);
+    for file_name in ["services.json", "settings.json"] {
+        let dest = app_data_dir.join(file_name);
+        if dest.exists() {
+            continue;
+        }
+        for legacy_dir in legacy_electron_data_dirs() {
+            let src = legacy_dir.join(file_name);
+            if src.is_file() {
+                let _ = fs::copy(&src, &dest);
+                break;
+            }
+        }
+    }
+}
+
+fn parse_config_array(raw: &str) -> Result<Vec<ServiceConfig>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid JSON ({})", e))?;
+    if val.is_array() {
+        let list: Vec<ServiceConfig> =
+            serde_json::from_value(val).map_err(|e| format!("invalid service entry: {}", e))?;
+        return Ok(list);
+    }
+    if let Some(services_val) = val.get("services").filter(|v| v.is_array()) {
+        let list: Vec<ServiceConfig> = serde_json::from_value(services_val.clone())
+            .map_err(|e| format!("invalid service entry: {}", e))?;
+        return Ok(list);
+    }
+    Err(r#"expected an array of services or { "services": [...] }"#.to_owned())
+}
+
+#[derive(Default)]
+struct ProcessTable {
+    children_by_parent: HashMap<u32, Vec<u32>>,
+    parent_of: HashMap<u32, u32>,
+}
+
+fn collect_descendants(table: &ProcessTable, root_pid: u32) -> Vec<u32> {
+    let mut descendants = Vec::new();
+    let mut queue = VecDeque::from([root_pid]);
+    let mut visited = HashSet::from([root_pid]);
+
+    while let Some(current) = queue.pop_front() {
+        if let Some(kids) = table.children_by_parent.get(&current) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    descendants.push(kid);
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    descendants
+}
+
+#[cfg(windows)]
+fn build_hidden_cmd(prog: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new(prog);
+    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(not(windows))]
+fn build_hidden_cmd(prog: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    cmd
+}
+
+fn get_process_table() -> Option<ProcessTable> {
+    let pairs: Vec<(u32, u32)> = if cfg!(windows) {
+        get_windows_process_pairs()?
+    } else {
+        get_posix_process_pairs()?
+    };
+
+    if pairs.is_empty() {
+        return None;
+    }
+
+    let mut table = ProcessTable::default();
+    for (pid, ppid) in pairs {
+        table.parent_of.insert(pid, ppid);
+        table.children_by_parent.entry(ppid).or_default().push(pid);
+    }
+    Some(table)
+}
+
+fn get_windows_process_pairs() -> Option<Vec<(u32, u32)>> {
+    let output = build_hidden_cmd(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", PROCESS_TABLE_PS],
+    )
+    .output()
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct WinProc {
+        process_id: u32,
+        parent_process_id: u32,
+    }
+
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let mut pairs = Vec::new();
+    match val {
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                if let Ok(p) = serde_json::from_value::<WinProc>(item) {
+                    pairs.push((p.process_id, p.parent_process_id));
+                }
+            }
+        }
+        other => {
+            if let Ok(p) = serde_json::from_value::<WinProc>(other) {
+                pairs.push((p.process_id, p.parent_process_id));
+            }
+        }
+    }
+    Some(pairs)
+}
+
+fn get_posix_process_pairs() -> Option<Vec<(u32, u32)>> {
+    let output = build_hidden_cmd("ps", &["-A", "-o", "pid=,ppid="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let mut pairs = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(p_s), Some(pp_s)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid)) = (p_s.parse::<u32>(), pp_s.parse::<u32>()) {
+            pairs.push((pid, ppid));
+        }
+    }
+    Some(pairs)
+}
+
+fn get_listening_ports_by_pid(only_pids: Option<&[u32]>) -> Option<HashMap<u32, HashSet<u16>>> {
+    if cfg!(windows) {
+        return get_windows_listening_ports();
+    }
+    if let Some(map) = get_posix_listening_ports(only_pids) {
+        return Some(map);
+    }
+    if cfg!(target_os = "linux") {
+        return get_linux_ss_listening_ports(only_pids);
+    }
+    None
+}
+
+fn get_windows_listening_ports() -> Option<HashMap<u32, HashSet<u16>>> {
+    let output = build_hidden_cmd("netstat", &["-ano"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut map: HashMap<u32, HashSet<u16>> = HashMap::new();
+
+    for line in stdout.lines() {
+        if !line.contains("LISTENING") {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 5 || !parts[0].to_uppercase().starts_with("TCP") {
+            continue;
+        }
+        let Ok(pid) = parts[4].parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        let Some(colon_idx) = parts[1].rfind(':') else {
+            continue;
+        };
+        let Ok(port) = parts[1][colon_idx + 1..].parse::<u16>() else {
+            continue;
+        };
+        map.entry(pid).or_default().insert(port);
+    }
+    Some(map)
+}
+
+fn get_posix_listening_ports(only_pids: Option<&[u32]>) -> Option<HashMap<u32, HashSet<u16>>> {
+    let mut args = vec![
+        "-nP".to_owned(),
+        "-iTCP".to_owned(),
+        "-sTCP:LISTEN".to_owned(),
+        "-F".to_owned(),
+        "pn".to_owned(),
+    ];
+    if let Some(pids) = only_pids {
+        if !pids.is_empty() {
+            let joined: String = pids
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            args.push("-a".to_owned());
+            args.push("-p".to_owned());
+            args.push(joined);
+        }
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = build_hidden_cmd("lsof", &arg_refs).output().ok()?;
+    // lsof exits 1 when nothing matches, which is not a tool failure.
+    let code = output.status.code();
+    if !output.status.success() && code != Some(1) {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut map: HashMap<u32, HashSet<u16>> = HashMap::new();
+    let mut current_pid: Option<u32> = None;
+
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            current_pid = rest.parse::<u32>().ok().filter(|&p| p > 0);
+        } else if let (Some(pid), Some(_)) = (current_pid, line.strip_prefix('n')) {
+            if let Some(colon_idx) = line.rfind(':') {
+                if let Ok(port) = line[colon_idx + 1..].parse::<u16>() {
+                    map.entry(pid).or_default().insert(port);
+                }
+            }
+        }
+    }
+    Some(map)
+}
+
+fn get_linux_ss_listening_ports(only_pids: Option<&[u32]>) -> Option<HashMap<u32, HashSet<u16>>> {
+    let output = build_hidden_cmd("ss", &["-Hltnp"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let wanted: Option<HashSet<u32>> =
+        only_pids.filter(|s| !s.is_empty()).map(|s| s.iter().copied().collect());
+    let pid_re = Regex::new(r"pid=(\d+)").ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut map: HashMap<u32, HashSet<u16>> = HashMap::new();
+
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let local_addr = parts[3];
+        let Some(colon_idx) = local_addr.rfind(':') else {
+            continue;
+        };
+        let Ok(port) = local_addr[colon_idx + 1..].parse::<u16>() else {
+            continue;
+        };
+        for cap in pid_re.captures_iter(line) {
+            if let Ok(pid) = cap[1].parse::<u32>() {
+                if let Some(ref w) = wanted {
+                    if !w.contains(&pid) {
+                        continue;
+                    }
+                }
+                map.entry(pid).or_default().insert(port);
+            }
+        }
+    }
+    Some(map)
+}
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32, sig: i32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe { libc::kill(-(pid as libc::pid_t), sig) == 0 }
+}
+
+impl ProcessManager {
+    pub fn new(app_data_dir: PathBuf, initial_workspace_root: Option<PathBuf>) -> Arc<Self> {
+        maybe_migrate_electron_files(&app_data_dir);
+        let global_config_path = app_data_dir.join("services.json");
+        let settings_path = app_data_dir.join("settings.json");
+
+        let storage_state =
+            resolve_initial_storage_state(&settings_path, &global_config_path, initial_workspace_root);
+
+        let mut inner = ProcessManagerInner {
+            services: Vec::new(),
+            config_save_blocked: false,
+            global_config_path,
+            settings_path,
+            storage_state,
+        };
+        Self::load_configs_locked(&mut inner);
+
+        let manager = Arc::new(Self {
+            inner: Arc::new(Mutex::new(inner)),
+            app_handle: Arc::new(Mutex::new(None)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            poll_kick: Arc::new((Mutex::new(false), Condvar::new())),
+        });
+
+        Self::spawn_background_threads(&manager);
+        manager
+    }
+
+    pub fn attach_app_handle(&self, app: AppHandle) {
+        if let Ok(mut guard) = self.app_handle.lock() {
+            *guard = Some(app);
+        }
+    }
+
+    pub fn dispose(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let (_, cvar) = &*self.poll_kick;
+        cvar.notify_all();
+    }
+
+    fn emit_event<T: Serialize + Clone>(&self, event: &str, payload: T) {
+        if let Ok(guard) = self.app_handle.lock() {
+            if let Some(ref app) = *guard {
+                let _ = app.emit(event, payload);
+            }
+        }
+    }
+
+    fn broadcast_runtime(&self, runtime: &ServiceRuntimeState) {
+        self.emit_event("process:runtime", runtime.clone());
+    }
+
+    fn broadcast_configs_changed(&self, snapshots: &[ServiceSnapshot]) {
+        self.emit_event("process:snapshots", snapshots.to_vec());
+    }
+
+    fn broadcast_storage_changed(&self, storage: &ConfigStorageState) {
+        self.emit_event("process:storage", storage.clone());
+    }
+
+    fn spawn_background_threads(manager: &Arc<Self>) {
+        // Prewarm POSIX login-shell env in background so initial start is instant.
+        thread::spawn(|| {
+            let _ = SHELL_ENV_CACHE.get(load_login_shell_env);
+        });
+
+        // 60ms batch flusher
+        let mgr_flush = Arc::clone(manager);
+        thread::spawn(move || {
+            while !mgr_flush.shutdown.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(BATCH_FLUSH_MS));
+                let mut to_emit: Vec<(LogBatchEvent, ServiceRuntimeState)> = Vec::new();
+                if let Ok(mut guard) = mgr_flush.inner.lock() {
+                    for svc in &mut guard.services {
+                        if !svc.pending_batch.is_empty() {
+                            let lines = std::mem::take(&mut svc.pending_batch);
+                            to_emit.push((
+                                LogBatchEvent {
+                                    service_id: svc.config.id.clone(),
+                                    lines,
+                                },
+                                svc.runtime.clone(),
+                            ));
+                        }
+                    }
+                }
+                for (batch, runtime) in to_emit {
+                    mgr_flush.emit_event("process:logBatch", batch);
+                    mgr_flush.broadcast_runtime(&runtime);
+                }
+            }
+        });
+
+        // 3000ms process tree & port poller
+        let mgr_poll = Arc::clone(manager);
+        thread::spawn(move || {
+            let (lock, cvar) = &*mgr_poll.poll_kick;
+            while !mgr_poll.shutdown.load(Ordering::SeqCst) {
+                let _ = mgr_poll.wait_poll_interval(lock, cvar);
+                if mgr_poll.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                mgr_poll.refresh_process_tree_and_ports();
+            }
+        });
+    }
+
+    fn wait_poll_interval(&self, lock: &Mutex<bool>, cvar: &Condvar) {
+        if let Ok(mut guard) = lock.lock() {
+            if !*guard {
+                let Ok((g, _)) = cvar.wait_timeout(guard, Duration::from_millis(PROCESS_POLL_MS))
+                else {
+                    return;
+                };
+                guard = g;
+            }
+            *guard = false;
+        }
+    }
+
+    fn kick_poller_after_delay(&self, delay_ms: u64) {
+        let kick = Arc::clone(&self.poll_kick);
+        let shutdown = Arc::clone(&self.shutdown);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(delay_ms));
+            if shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            let (lock, cvar) = &*kick;
+            if let Ok(mut guard) = lock.lock() {
+                *guard = true;
+                cvar.notify_all();
+            }
+        });
+    }
+
+    fn refresh_process_tree_and_ports(&self) {
+        let active: Vec<(String, u64, u32, Vec<u32>)> = {
+            let Ok(guard) = self.inner.lock() else {
+                return;
+            };
+            guard
+                .services
+                .iter()
+                .filter_map(|s| {
+                    let pid = s.runtime.pid?;
+                    if s.active_run
+                        && !s.stop_requested
+                        && matches!(
+                            s.runtime.status,
+                            ServiceStatus::Running | ServiceStatus::Starting | ServiceStatus::Stopping
+                        )
+                    {
+                        Some((s.config.id.clone(), s.generation, pid, s.runtime.child_pids.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        if active.is_empty() {
+            return;
+        }
+
+        let (table, ports_by_pid) = if cfg!(windows) {
+            thread::scope(|s| {
+                let h_table = s.spawn(get_process_table);
+                let h_ports = s.spawn(|| get_listening_ports_by_pid(None));
+                (h_table.join().unwrap_or(None), h_ports.join().unwrap_or(None))
+            })
+        } else {
+            let table = get_process_table();
+            let mut our_pids: Vec<u32> = Vec::new();
+            for (_, _, root_pid, fallback_kids) in &active {
+                our_pids.push(*root_pid);
+                if let Some(ref tbl) = table {
+                    our_pids.extend(collect_descendants(tbl, *root_pid));
+                } else {
+                    our_pids.extend(fallback_kids.iter().copied());
+                }
+            }
+            let ports = get_listening_ports_by_pid(Some(&our_pids));
+            (table, ports)
+        };
+
+        let mut updated_runtimes = Vec::new();
+        if let Ok(mut guard) = self.inner.lock() {
+            for (svc_id, gen, root_pid, fallback_kids) in active {
+                let Some(svc) = guard
+                    .services
+                    .iter_mut()
+                    .find(|s| s.config.id == svc_id && s.generation == gen && s.active_run && !s.stop_requested)
+                else {
+                    continue;
+                };
+
+                let descendants = if let Some(ref tbl) = table {
+                    collect_descendants(tbl, root_pid)
+                } else {
+                    fallback_kids
+                };
+
+                let detected_ports = if let Some(ref port_map) = ports_by_pid {
+                    let mut port_set = HashSet::new();
+                    for pid in std::iter::once(root_pid).chain(descendants.iter().copied()) {
+                        if let Some(ps) = port_map.get(&pid) {
+                            port_set.extend(ps.iter().copied());
+                        }
+                    }
+                    let mut list: Vec<u16> = port_set.into_iter().collect();
+                    list.sort_unstable();
+                    list
+                } else {
+                    svc.runtime.detected_ports.clone()
+                };
+
+                if descendants != svc.runtime.child_pids || detected_ports != svc.runtime.detected_ports {
+                    svc.runtime.child_pids = descendants;
+                    svc.runtime.detected_ports = detected_ports;
+                    updated_runtimes.push(svc.runtime.clone());
+                }
+            }
+        }
+
+        for rt in updated_runtimes {
+            self.broadcast_runtime(&rt);
+        }
+    }
+
+    fn resolve_loaded_cwd(storage: &ConfigStorageState, raw_cwd: &str) -> String {
+        let trimmed = raw_cwd.trim();
+        let pb = Path::new(trimmed);
+        if storage.mode == StorageMode::Workspace && !pb.is_absolute() {
+            if let Some(ref root) = storage.workspace_root {
+                return resolve_abs(&Path::new(root).join(pb))
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
+        trimmed.to_owned()
+    }
+
+    fn serialize_saved_cwd(storage: &ConfigStorageState, abs_cwd: &str) -> String {
+        if storage.mode != StorageMode::Workspace {
+            return abs_cwd.to_owned();
+        }
+        if let Some(ref root) = storage.workspace_root {
+            relativize_cwd(abs_cwd, root)
+        } else {
+            abs_cwd.to_owned()
+        }
+    }
+
+    fn load_configs_locked(inner: &mut ProcessManagerInner) {
+        inner.services.clear();
+        inner.storage_state.load_warning = None;
+        inner.config_save_blocked = false;
+
+        let file_path = PathBuf::from(&inner.storage_state.config_file_path);
+        if !file_path.is_file() {
+            return;
+        }
+
+        let raw = match fs::read_to_string(&file_path) {
+            Ok(s) => s,
+            Err(e) => {
+                let backup = backup_unreadable_file(&file_path);
+                inner.config_save_blocked = backup.is_none();
+                inner.storage_state.load_warning = Some(match backup {
+                    Some(b) => format!(
+                        "Could not read {} ({}). A copy was saved to {}.",
+                        file_path.display(),
+                        e,
+                        b
+                    ),
+                    None => format!(
+                        "Could not read {} ({}). Fix the file before making changes, or they will overwrite it.",
+                        file_path.display(),
+                        e
+                    ),
+                });
+                return;
+            }
+        };
+
+        let list = match parse_config_array(&raw) {
+            Ok(l) => l,
+            Err(reason) => {
+                let backup = backup_unreadable_file(&file_path);
+                inner.config_save_blocked = backup.is_none();
+                inner.storage_state.load_warning = Some(match backup {
+                    Some(b) => format!(
+                        "Could not read {} ({}). A copy was saved to {}.",
+                        file_path.display(),
+                        reason,
+                        b
+                    ),
+                    None => format!(
+                        "Could not read {} ({}). Fix the file before making changes, or they will overwrite it.",
+                        file_path.display(),
+                        reason
+                    ),
+                });
+                return;
+            }
+        };
+
+        for mut cfg in list {
+            if cfg.id.is_empty() || cfg.name.is_empty() || cfg.command.is_empty() || cfg.cwd.is_empty() {
+                continue;
+            }
+            cfg.cwd = Self::resolve_loaded_cwd(&inner.storage_state, &cfg.cwd);
+            inner.services.push(ManagedService::new(cfg));
+        }
+    }
+
+    fn save_configs_locked(&self, inner: &mut ProcessManagerInner) {
+        if inner.config_save_blocked {
+            self.emit_event(
+                "app:error",
+                "Changes were not saved: the config file could not be read and no backup of it could be made."
+                    .to_owned(),
+            );
+            return;
+        }
+
+        for (idx, svc) in inner.services.iter_mut().enumerate() {
+            svc.config.order = Some(idx as u32);
+        }
+
+        let configs: Vec<ServiceConfig> = inner
+            .services
+            .iter()
+            .map(|s| {
+                let mut c = s.config.clone();
+                c.cwd = Self::serialize_saved_cwd(&inner.storage_state, &c.cwd);
+                c
+            })
+            .collect();
+
+        let serialized = if inner.storage_state.mode == StorageMode::Workspace {
+            serde_json::to_string_pretty(&StoredConfigFileObject {
+                version: 1,
+                services: configs,
+            })
+        } else {
+            serde_json::to_string_pretty(&configs)
+        };
+
+        let content = match serialized {
+            Ok(c) => c,
+            Err(e) => {
+                self.emit_event("app:error", format!("Failed to serialize configs: {}", e));
+                return;
+            }
+        };
+
+        if let Err(reason) =
+            write_file_atomic(Path::new(&inner.storage_state.config_file_path), &content)
+        {
+            self.emit_event(
+                "app:error",
+                format!(
+                    "Could not save {}: {}",
+                    inner.storage_state.config_file_path, reason
+                ),
+            );
+        }
+    }
+
+    pub fn get_snapshots(&self) -> Vec<ServiceSnapshot> {
+        let Ok(guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        guard
+            .services
+            .iter()
+            .map(|s| ServiceSnapshot {
+                config: s.config.clone(),
+                runtime: s.runtime.clone(),
+            })
+            .collect()
+    }
+
+    pub fn get_storage_state(&self) -> ConfigStorageState {
+        let Ok(guard) = self.inner.lock() else {
+            return ConfigStorageState {
+                mode: StorageMode::Global,
+                workspace_root: None,
+                config_file_path: String::new(),
+                recent_workspaces: Vec::new(),
+                load_warning: None,
+            };
+        };
+        guard.storage_state.clone()
+    }
+
+    pub fn get_logs(&self, service_id: &str) -> Vec<LogLine> {
+        let Ok(guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let Some(svc) = guard.services.iter().find(|s| s.config.id == service_id) else {
+            return Vec::new();
+        };
+        let len = svc.logs.len();
+        let start = len.saturating_sub(MAX_LOG_LINES);
+        svc.logs[start..].to_vec()
+    }
+
+    pub fn get_running_count(&self) -> usize {
+        let Ok(guard) = self.inner.lock() else {
+            return 0;
+        };
+        guard
+            .services
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.runtime.status,
+                    ServiceStatus::Running | ServiceStatus::Starting | ServiceStatus::Stopping
+                )
+            })
+            .count()
+    }
+
+    pub fn switch_to_global(&self) -> WorkspaceSwitchResult {
+        if self.get_running_count() > 0 {
+            self.stop_all(false);
+        }
+        let (storage, snapshots) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.storage_state = ConfigStorageState {
+                mode: StorageMode::Global,
+                workspace_root: None,
+                config_file_path: guard.global_config_path.to_string_lossy().into_owned(),
+                recent_workspaces: guard.storage_state.recent_workspaces.clone(),
+                load_warning: None,
+            };
+            save_settings(&guard.settings_path, &guard.storage_state);
+            Self::load_configs_locked(&mut guard);
+            let snaps: Vec<ServiceSnapshot> = guard
+                .services
+                .iter()
+                .map(|s| ServiceSnapshot {
+                    config: s.config.clone(),
+                    runtime: s.runtime.clone(),
+                })
+                .collect();
+            (guard.storage_state.clone(), snaps)
+        };
+        self.broadcast_configs_changed(&snapshots);
+        self.broadcast_storage_changed(&storage);
+        WorkspaceSwitchResult {
+            storage,
+            services: snapshots,
+            created_new_file: false,
+        }
+    }
+
+    pub fn open_workspace(&self, folder_path: &str) -> Result<WorkspaceSwitchResult, String> {
+        let resolved_root = resolve_abs(Path::new(folder_path));
+        if !resolved_root.exists() {
+            return Err(format!(
+                "Workspace folder does not exist: {}",
+                resolved_root.display()
+            ));
+        }
+        if self.get_running_count() > 0 {
+            self.stop_all(false);
+        }
+
+        let root_str = resolved_root.to_string_lossy().into_owned();
+        let config_file_path = resolved_root.join(WORKSPACE_CONFIG_FILENAME);
+        let created_new_file = !config_file_path.exists();
+
+        let (storage, snapshots) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let recent = merge_recent_workspaces(&guard.storage_state.recent_workspaces, &root_str);
+            guard.storage_state = ConfigStorageState {
+                mode: StorageMode::Workspace,
+                workspace_root: Some(root_str),
+                config_file_path: config_file_path.to_string_lossy().into_owned(),
+                recent_workspaces: recent,
+                load_warning: None,
+            };
+            save_settings(&guard.settings_path, &guard.storage_state);
+
+            if created_new_file {
+                guard.services.clear();
+                guard.config_save_blocked = false;
+                self.save_configs_locked(&mut guard);
+            } else {
+                Self::load_configs_locked(&mut guard);
+            }
+            let snaps: Vec<ServiceSnapshot> = guard
+                .services
+                .iter()
+                .map(|s| ServiceSnapshot {
+                    config: s.config.clone(),
+                    runtime: s.runtime.clone(),
+                })
+                .collect();
+            (guard.storage_state.clone(), snaps)
+        };
+
+        self.broadcast_configs_changed(&snapshots);
+        self.broadcast_storage_changed(&storage);
+        Ok(WorkspaceSwitchResult {
+            storage,
+            services: snapshots,
+            created_new_file,
+        })
+    }
+
+    pub fn save_copy_to_workspace(&self, folder_path: &str) -> Result<WorkspaceSwitchResult, String> {
+        let resolved_root = resolve_abs(Path::new(folder_path));
+        if !resolved_root.exists() {
+            return Err(format!(
+                "Workspace folder does not exist: {}",
+                resolved_root.display()
+            ));
+        }
+        if self.get_running_count() > 0 {
+            self.stop_all(false);
+        }
+
+        let root_str = resolved_root.to_string_lossy().into_owned();
+        let config_file_path = resolved_root.join(WORKSPACE_CONFIG_FILENAME);
+
+        let (storage, snapshots) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let current_configs: Vec<ServiceConfig> =
+                guard.services.iter().map(|s| s.config.clone()).collect();
+            let recent = merge_recent_workspaces(&guard.storage_state.recent_workspaces, &root_str);
+            guard.storage_state = ConfigStorageState {
+                mode: StorageMode::Workspace,
+                workspace_root: Some(root_str),
+                config_file_path: config_file_path.to_string_lossy().into_owned(),
+                recent_workspaces: recent,
+                load_warning: None,
+            };
+            save_settings(&guard.settings_path, &guard.storage_state);
+
+            guard.services.clear();
+            for cfg in current_configs {
+                guard.services.push(ManagedService::new(cfg));
+            }
+            guard.config_save_blocked = false;
+            self.save_configs_locked(&mut guard);
+            let snaps: Vec<ServiceSnapshot> = guard
+                .services
+                .iter()
+                .map(|s| ServiceSnapshot {
+                    config: s.config.clone(),
+                    runtime: s.runtime.clone(),
+                })
+                .collect();
+            (guard.storage_state.clone(), snaps)
+        };
+
+        self.broadcast_configs_changed(&snapshots);
+        self.broadcast_storage_changed(&storage);
+        Ok(WorkspaceSwitchResult {
+            storage,
+            services: snapshots,
+            created_new_file: false,
+        })
+    }
+
+    pub fn remove_recent_workspace(&self, folder_path: &str) -> ConfigStorageState {
+        let resolved = resolve_abs(Path::new(folder_path))
+            .to_string_lossy()
+            .into_owned();
+        let storage = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .storage_state
+                .recent_workspaces
+                .retain(|p| !same_path(p, &resolved));
+            save_settings(&guard.settings_path, &guard.storage_state);
+            guard.storage_state.clone()
+        };
+        self.broadcast_storage_changed(&storage);
+        storage
+    }
+
+    pub fn upsert_service(&self, input: UpsertServiceInput) -> ServiceSnapshot {
+        let (snap, runtime_opt, snaps) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let existing_idx = input
+                .id
+                .as_ref()
+                .and_then(|id| guard.services.iter().position(|s| &s.config.id == id));
+
+            let id = existing_idx
+                .map(|i| guard.services[i].config.id.clone())
+                .unwrap_or_else(new_uuid_v4);
+
+            let fallback_order = existing_idx
+                .and_then(|i| guard.services[i].config.order)
+                .unwrap_or(guard.services.len() as u32);
+
+            let cfg = ServiceConfig {
+                id,
+                name: input.name.trim().to_owned(),
+                group: input
+                    .group
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Default")
+                    .to_owned(),
+                service_type: input.service_type.unwrap_or(ServiceType::Shell),
+                command: input.command.trim().to_owned(),
+                cwd: input.cwd.trim().to_owned(),
+                env: input.env.filter(|m| !m.is_empty()),
+                ports: input.ports.filter(|p| !p.is_empty()),
+                ready_pattern: input
+                    .ready_pattern
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                startup_delay_ms: input.startup_delay_ms,
+                auto_scroll_default: Some(input.auto_scroll_default.unwrap_or(true)),
+                order: Some(input.order.unwrap_or(fallback_order)),
+            };
+
+            let (snap, rt_opt) = if let Some(idx) = existing_idx {
+                let svc = &mut guard.services[idx];
+                svc.config = cfg;
+                svc.ready_regex = compile_ready_regex(svc.config.ready_pattern.as_deref());
+                (
+                    ServiceSnapshot {
+                        config: svc.config.clone(),
+                        runtime: svc.runtime.clone(),
+                    },
+                    Some(svc.runtime.clone()),
+                )
+            } else {
+                let managed = ManagedService::new(cfg);
+                let snap = ServiceSnapshot {
+                    config: managed.config.clone(),
+                    runtime: managed.runtime.clone(),
+                };
+                guard.services.push(managed);
+                (snap, None)
+            };
+
+            self.save_configs_locked(&mut guard);
+            let snaps: Vec<ServiceSnapshot> = guard
+                .services
+                .iter()
+                .map(|s| ServiceSnapshot {
+                    config: s.config.clone(),
+                    runtime: s.runtime.clone(),
+                })
+                .collect();
+            (snap, rt_opt, snaps)
+        };
+
+        if let Some(rt) = runtime_opt {
+            self.broadcast_runtime(&rt);
+        }
+        self.broadcast_configs_changed(&snaps);
+        snap
+    }
+
+    pub fn delete_service(&self, service_id: &str) {
+        let active = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .services
+                .iter()
+                .find(|s| s.config.id == service_id)
+                .map(|s| s.active_run)
+                .unwrap_or(false)
+        };
+        if active {
+            self.stop_service(service_id, true);
+        }
+        let snaps = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.services.retain(|s| s.config.id != service_id);
+            self.save_configs_locked(&mut guard);
+            guard
+                .services
+                .iter()
+                .map(|s| ServiceSnapshot {
+                    config: s.config.clone(),
+                    runtime: s.runtime.clone(),
+                })
+                .collect::<Vec<_>>()
+        };
+        self.broadcast_configs_changed(&snaps);
+    }
+
+    pub fn reorder_service(
+        &self,
+        dragged_id: &str,
+        target_id: &str,
+        position: &str,
+    ) -> Vec<ServiceSnapshot> {
+        if dragged_id == target_id {
+            return self.get_snapshots();
+        }
+        let snaps = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(from_idx) = guard.services.iter().position(|s| s.config.id == dragged_id)
+            else {
+                return guard
+                    .services
+                    .iter()
+                    .map(|s| ServiceSnapshot {
+                        config: s.config.clone(),
+                        runtime: s.runtime.clone(),
+                    })
+                    .collect();
+            };
+            if !guard.services.iter().any(|s| s.config.id == target_id) {
+                return guard
+                    .services
+                    .iter()
+                    .map(|s| ServiceSnapshot {
+                        config: s.config.clone(),
+                        runtime: s.runtime.clone(),
+                    })
+                    .collect();
+            }
+
+            let mut dragged = guard.services.remove(from_idx);
+            let Some(target_new_idx) = guard.services.iter().position(|s| s.config.id == target_id)
+            else {
+                guard.services.insert(from_idx, dragged);
+                return guard
+                    .services
+                    .iter()
+                    .map(|s| ServiceSnapshot {
+                        config: s.config.clone(),
+                        runtime: s.runtime.clone(),
+                    })
+                    .collect();
+            };
+
+            dragged.config.group = guard.services[target_new_idx].config.group.clone();
+            let insert_idx = if position == "before" {
+                target_new_idx
+            } else {
+                target_new_idx + 1
+            };
+            guard.services.insert(insert_idx, dragged);
+
+            self.save_configs_locked(&mut guard);
+            guard
+                .services
+                .iter()
+                .map(|s| ServiceSnapshot {
+                    config: s.config.clone(),
+                    runtime: s.runtime.clone(),
+                })
+                .collect::<Vec<_>>()
+        };
+        self.broadcast_configs_changed(&snaps);
+        snaps
+    }
+
+    pub fn import_configs(
+        &self,
+        configs: Vec<ServiceConfig>,
+        replace_all: bool,
+    ) -> Vec<ServiceSnapshot> {
+        if replace_all {
+            let snaps = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.services.retain(|s| s.active_run);
+                self.save_configs_locked(&mut guard);
+                guard
+                    .services
+                    .iter()
+                    .map(|s| ServiceSnapshot {
+                        config: s.config.clone(),
+                        runtime: s.runtime.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            self.broadcast_configs_changed(&snaps);
+        }
+
+        for raw in configs {
+            if raw.name.trim().is_empty()
+                || raw.command.trim().is_empty()
+                || raw.cwd.trim().is_empty()
+            {
+                continue;
+            }
+            let ports = raw
+                .ports
+                .map(|ps| ps.into_iter().filter(|&p| p > 0).collect::<Vec<_>>())
+                .filter(|ps| !ps.is_empty());
+            self.upsert_service(UpsertServiceInput {
+                id: if replace_all { Some(raw.id) } else { None },
+                name: raw.name,
+                group: Some(raw.group),
+                service_type: Some(raw.service_type),
+                command: raw.command,
+                cwd: raw.cwd,
+                env: raw.env,
+                ports,
+                ready_pattern: raw.ready_pattern,
+                startup_delay_ms: raw.startup_delay_ms,
+                auto_scroll_default: raw.auto_scroll_default,
+                order: None,
+            });
+        }
+        self.get_snapshots()
+    }
+
+    pub fn export_configs_to_file(&self, file_path: &str) -> Result<bool, String> {
+        let base_dir = Path::new(file_path)
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_string_lossy()
+            .into_owned();
+
+        let content = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let list: Vec<ServiceConfig> = guard
+                .services
+                .iter()
+                .map(|s| {
+                    let mut c = s.config.clone();
+                    c.cwd = relativize_cwd(&c.cwd, &base_dir);
+                    c
+                })
+                .collect();
+            if guard.storage_state.mode == StorageMode::Workspace {
+                serde_json::to_string_pretty(&StoredConfigFileObject {
+                    version: 1,
+                    services: list,
+                })
+            } else {
+                serde_json::to_string_pretty(&list)
+            }
+            .map_err(|e| format!("Failed to serialize configurations: {}", e))?
+        };
+
+        write_file_atomic(Path::new(file_path), &content)?;
+        Ok(true)
+    }
+
+    pub fn import_configs_from_file(&self, file_path: &str) -> Result<Vec<ServiceSnapshot>, String> {
+        let raw = fs::read_to_string(file_path)
+            .map_err(|e| format!("Could not read {}: {}", file_path, e))?;
+        let mut list = parse_config_array(&raw)
+            .map_err(|_| "Selected JSON file is not a valid service configuration.".to_owned())?;
+
+        let base_dir = Path::new(file_path).parent().unwrap_or_else(|| Path::new("."));
+        for item in &mut list {
+            let pb = Path::new(&item.cwd);
+            if !item.cwd.is_empty() && !pb.is_absolute() {
+                item.cwd = resolve_abs(&base_dir.join(pb))
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
+        Ok(self.import_configs(list, false))
+    }
+
+    pub fn clear_logs(&self, service_id: &str) {
+        let runtime = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(svc) = guard.services.iter_mut().find(|s| s.config.id == service_id) else {
+                return;
+            };
+            svc.logs.clear();
+            svc.pending_batch.clear();
+            svc.active_error_block_id = None;
+            svc.runtime.error_count = 0;
+            svc.runtime.warn_count = 0;
+            svc.runtime.line_count = 0;
+            svc.runtime.clone()
+        };
+        self.emit_event(
+            "process:logCleared",
+            LogClearedEvent {
+                service_id: service_id.to_owned(),
+            },
+        );
+        self.broadcast_runtime(&runtime);
+    }
+
+    pub fn start_service(self: &Arc<Self>, service_id: &str) -> Option<ServiceRuntimeState> {
+        let (cfg, gen, exit_sig, already_rt) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let svc = guard.services.iter_mut().find(|s| s.config.id == service_id)?;
+
+            if svc.active_run
+                && matches!(
+                    svc.runtime.status,
+                    ServiceStatus::Running | ServiceStatus::Starting
+                )
+            {
+                return Some(svc.runtime.clone());
+            }
+
+            if svc.active_run && svc.runtime.status == ServiceStatus::Stopping {
+                Self::append_system_line_locked(
+                    svc,
+                    "[multi-service-console] Still stopping the previous instance; start it again once it has stopped.",
+                    false,
+                );
+                return Some(svc.runtime.clone());
+            }
+
+            if !Path::new(&svc.config.cwd).exists() {
+                svc.runtime.status = ServiceStatus::Crashed;
+                svc.runtime.exit_code = Some(-1);
+                let msg = format!(
+                    "[multi-service-console] Working directory does not exist: {}",
+                    svc.config.cwd
+                );
+                Self::append_system_line_locked(svc, &msg, true);
+                let rt = svc.runtime.clone();
+                drop(guard);
+                self.broadcast_runtime(&rt);
+                return Some(rt);
+            }
+
+            svc.generation = svc.generation.wrapping_add(1);
+            let gen = svc.generation;
+            let exit_sig = ExitSignal::new();
+            svc.stop_requested = false;
+            svc.runtime.status = if svc.config.ready_pattern.is_some() {
+                ServiceStatus::Starting
+            } else {
+                ServiceStatus::Running
+            };
+            svc.runtime.started_at = Some(now_ms());
+            svc.runtime.stopped_at = None;
+            svc.runtime.exit_code = None;
+            svc.runtime.child_pids.clear();
+            svc.runtime.detected_ports.clear();
+            svc.exit_signal = Some(exit_sig.clone());
+
+            (svc.config.clone(), gen, exit_sig, None::<ServiceRuntimeState>)
+        };
+
+        let _ = already_rt;
+        let resolved_command = normalize_shell_command(&cfg.command);
+
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(svc) = guard
+                .services
+                .iter_mut()
+                .find(|s| s.config.id == cfg.id && s.generation == gen)
+            {
+                let banner = format!(
+                    "[multi-service-console] Starting \"{}\" in {}\n> {}",
+                    cfg.name, cfg.cwd, resolved_command
+                );
+                Self::append_system_line_locked(svc, &banner, false);
+            }
+        }
+
+        let base_env = SHELL_ENV_CACHE.get(load_login_shell_env);
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/d", "/s", "/c", &resolved_command]);
+            #[cfg(windows)]
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        } else {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", &resolved_command]);
+            #[cfg(unix)]
+            unsafe {
+                c.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            c
+        };
+
+        cmd.current_dir(&cfg.cwd)
+            .env_clear()
+            .envs(base_env)
+            .env("FORCE_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if let Some(ref extra_env) = cfg.env {
+            cmd.envs(extra_env);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let rt = {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(svc) = guard
+                        .services
+                        .iter_mut()
+                        .find(|s| s.config.id == cfg.id && s.generation == gen)
+                    {
+                        Self::append_system_line_locked(
+                            svc,
+                            &format!("[multi-service-console] Spawn error: {}", err),
+                            true,
+                        );
+                        svc.runtime.status = ServiceStatus::Crashed;
+                        svc.runtime.pid = None;
+                        svc.runtime.child_pids.clear();
+                        svc.runtime.detected_ports.clear();
+                        svc.runtime.stopped_at = Some(now_ms());
+                        svc.active_run = false;
+                        svc.exit_signal = None;
+                        Some(svc.runtime.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(ref r) = rt {
+                    self.broadcast_runtime(r);
+                }
+                return rt;
+            }
+        };
+
+        let pid = child.id();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let rt = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(svc) = guard
+                .services
+                .iter_mut()
+                .find(|s| s.config.id == cfg.id && s.generation == gen)
+            else {
+                return None;
+            };
+            svc.active_run = true;
+            svc.runtime.pid = Some(pid);
+            svc.runtime.clone()
+        };
+        self.broadcast_runtime(&rt);
+
+        if let Some(out) = stdout {
+            self.spawn_stream_reader(cfg.id.clone(), gen, out, LogStream::Stdout);
+        }
+        if let Some(err) = stderr {
+            self.spawn_stream_reader(cfg.id.clone(), gen, err, LogStream::Stderr);
+        }
+        self.spawn_exit_waiter(cfg.id.clone(), gen, child, exit_sig);
+        self.kick_poller_after_delay(1200);
+
+        Some(rt)
+    }
+
+    fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
+        self: &Arc<Self>,
+        service_id: String,
+        gen: u64,
+        reader: R,
+        stream: LogStream,
+    ) {
+        let mgr = Arc::clone(self);
+        thread::spawn(move || {
+            let mut buf_reader = BufReader::new(reader);
+            let mut buf = Vec::with_capacity(512);
+            while !mgr.shutdown.load(Ordering::SeqCst) {
+                buf.clear();
+                match buf_reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let raw_s = String::from_utf8_lossy(&buf);
+                        for part in raw_s.split(&['\r', '\n'][..]) {
+                            if part.is_empty() {
+                                continue;
+                            }
+                            let mut ready_rt = None;
+                            if let Ok(mut guard) = mgr.inner.lock() {
+                                if let Some(svc) = guard
+                                    .services
+                                    .iter_mut()
+                                    .find(|s| s.config.id == service_id && s.generation == gen)
+                                {
+                                    ready_rt = Self::ingest_line_locked(svc, part, stream, None);
+                                }
+                            }
+                            if let Some(rt) = ready_rt {
+                                mgr.broadcast_runtime(&rt);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_exit_waiter(
+        self: &Arc<Self>,
+        service_id: String,
+        gen: u64,
+        mut child: Child,
+        exit_sig: ExitSignal,
+    ) {
+        let mgr = Arc::clone(self);
+        thread::spawn(move || {
+            let status = child.wait().ok();
+            let code = status.as_ref().and_then(|s| s.code());
+            let sig_str = status_signal_name(status.as_ref());
+            exit_sig.notify_exit(code);
+            mgr.finalize_child_exit(&service_id, gen, code, sig_str);
+        });
+    }
+
+    fn finalize_child_exit(
+        &self,
+        service_id: &str,
+        gen: u64,
+        code: Option<i32>,
+        signal_name: Option<String>,
+    ) {
+        let (batch_opt, rt_opt) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(svc) = guard
+                .services
+                .iter_mut()
+                .find(|s| s.config.id == service_id && s.generation == gen && s.active_run)
+            else {
+                return;
+            };
+
+            let was_stopped = svc.stop_requested;
+            svc.active_run = false;
+            svc.exit_signal = None;
+            svc.runtime.pid = None;
+            svc.runtime.child_pids.clear();
+            svc.runtime.detected_ports.clear();
+            svc.runtime.stopped_at = Some(now_ms());
+            svc.runtime.exit_code = Some(code.unwrap_or(if was_stopped { 0 } else { -1 }));
+            svc.runtime.status = if was_stopped || code == Some(0) {
+                ServiceStatus::Stopped
+            } else {
+                ServiceStatus::Crashed
+            };
+
+            let code_label = code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "null".to_owned());
+            let sig_label = signal_name
+                .map(|s| format!(", signal={}", s))
+                .unwrap_or_default();
+            Self::append_system_line_locked(
+                svc,
+                &format!(
+                    "[multi-service-console] Process exited (code={}{})",
+                    code_label, sig_label
+                ),
+                svc.runtime.status == ServiceStatus::Crashed,
+            );
+
+            let batch = if svc.pending_batch.is_empty() {
+                None
+            } else {
+                Some(LogBatchEvent {
+                    service_id: svc.config.id.clone(),
+                    lines: std::mem::take(&mut svc.pending_batch),
+                })
+            };
+            (batch, Some(svc.runtime.clone()))
+        };
+
+        if let Some(batch) = batch_opt {
+            self.emit_event("process:logBatch", batch);
+        }
+        if let Some(rt) = rt_opt {
+            self.broadcast_runtime(&rt);
+        }
+    }
+
+    pub fn stop_service(&self, service_id: &str, force: bool) {
+        let snap = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(svc) = guard.services.iter_mut().find(|s| s.config.id == service_id) else {
+                return;
+            };
+
+            let root_pid = svc.runtime.pid;
+            if !svc.active_run && root_pid.is_none() && svc.runtime.child_pids.is_empty() {
+                if svc.runtime.status != ServiceStatus::Stopped {
+                    svc.runtime.status = ServiceStatus::Stopped;
+                    let rt = svc.runtime.clone();
+                    drop(guard);
+                    self.broadcast_runtime(&rt);
+                }
+                return;
+            }
+
+            svc.stop_requested = true;
+            svc.runtime.status = ServiceStatus::Stopping;
+            let pid_label = root_pid
+                .map(|p| format!(" (PID {})", p))
+                .unwrap_or_default();
+            let force_label = if force { " [force]" } else { "" };
+            Self::append_system_line_locked(
+                svc,
+                &format!(
+                    "[multi-service-console] Stopping process{}{}...",
+                    pid_label, force_label
+                ),
+                false,
+            );
+
+            let rt = svc.runtime.clone();
+            let info = (
+                svc.generation,
+                svc.active_run,
+                root_pid,
+                svc.runtime.child_pids.clone(),
+                svc.runtime.detected_ports.clone(),
+                svc.exit_signal.clone(),
+                rt.clone(),
+            );
+            drop(guard);
+            self.broadcast_runtime(&rt);
+            info
+        };
+
+        let (gen, active_run, root_pid, child_pids, ports, exit_signal, _) = snap;
+
+        if cfg!(windows) {
+            let mut known_pids: HashSet<u32> = child_pids.into_iter().filter(|&p| p > 0).collect();
+            if let Some(rp) = root_pid.filter(|&p| p > 0) {
+                known_pids.insert(rp);
+            }
+
+            let (table, ports_by_pid) = thread::scope(|s| {
+                let h_table = s.spawn(get_process_table);
+                let h_ports = s.spawn(|| {
+                    if !ports.is_empty() {
+                        get_listening_ports_by_pid(None)
+                    } else {
+                        None
+                    }
+                });
+                let _h_kill = s.spawn(move || {
+                    if let Some(rp) = root_pid.filter(|&p| active_run && p > 0) {
+                        let pid_str = rp.to_string();
+                        let _ = build_hidden_cmd("taskkill", &["/PID", &pid_str, "/T", "/F"])
+                            .output();
+                    }
+                });
+                (h_table.join().unwrap_or(None), h_ports.join().unwrap_or(None))
+            });
+
+            if let Some(ref tbl) = table {
+                let mut tree = known_pids;
+                if let Some(rp) = root_pid.filter(|&p| p > 0) {
+                    tree.extend(collect_descendants(tbl, rp));
+                }
+                let is_in_tree = |pid: u32| -> bool {
+                    tbl.parent_of
+                        .get(&pid)
+                        .map(|parent| tree.contains(parent))
+                        .unwrap_or(false)
+                };
+
+                let mut extra_pids: HashSet<u32> = HashSet::new();
+                for &pid in &tree {
+                    if Some(pid) != root_pid && is_in_tree(pid) {
+                        extra_pids.insert(pid);
+                    }
+                }
+                if let Some(ref pmap) = ports_by_pid {
+                    for (&pid, pid_ports) in pmap {
+                        if Some(pid) != root_pid
+                            && ports.iter().any(|p| pid_ports.contains(p))
+                            && is_in_tree(pid)
+                        {
+                            extra_pids.insert(pid);
+                        }
+                    }
+                }
+                if !extra_pids.is_empty() {
+                    thread::scope(|s| {
+                        for pid in extra_pids {
+                            s.spawn(move || {
+                                let pid_str = pid.to_string();
+                                let _ =
+                                    build_hidden_cmd("taskkill", &["/PID", &pid_str, "/T", "/F"])
+                                        .output();
+                            });
+                        }
+                    });
+                }
+            }
+
+            if let Some(sig) = exit_signal {
+                if !sig.wait_timeout(Duration::from_millis(900)) {
+                    self.finalize_child_exit(service_id, gen, Some(0), None);
+                }
+            } else {
+                self.mark_stopped_no_child(service_id, gen);
+            }
+            return;
+        }
+
+        // POSIX: process runs in its own session/process group.
+        if !active_run {
+            self.mark_stopped_no_child(service_id, gen);
+            return;
+        }
+
+        #[cfg(unix)]
+        {
+            if let Some(rp) = root_pid.filter(|&p| p > 0) {
+                let first_sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+                if !signal_process_group(rp, first_sig) {
+                    unsafe {
+                        libc::kill(rp as libc::pid_t, first_sig);
+                    }
+                }
+            }
+            if let Some(sig) = exit_signal {
+                let wait_ms = if force { 500 } else { 4000 };
+                if !sig.wait_timeout(Duration::from_millis(wait_ms)) {
+                    if let Some(rp) = root_pid.filter(|&p| p > 0) {
+                        if !signal_process_group(rp, libc::SIGKILL) {
+                            unsafe {
+                                libc::kill(rp as libc::pid_t, libc::SIGKILL);
+                            }
+                        }
+                    }
+                    if !sig.wait_timeout(Duration::from_millis(600)) {
+                        self.finalize_child_exit(
+                            service_id,
+                            gen,
+                            None,
+                            Some("SIGKILL".to_owned()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn mark_stopped_no_child(&self, service_id: &str, gen: u64) {
+        let rt = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(svc) = guard
+                .services
+                .iter_mut()
+                .find(|s| s.config.id == service_id && s.generation == gen)
+            else {
+                return;
+            };
+            svc.active_run = false;
+            svc.runtime.pid = None;
+            svc.runtime.child_pids.clear();
+            svc.runtime.detected_ports.clear();
+            svc.runtime.stopped_at = Some(now_ms());
+            svc.runtime.status = ServiceStatus::Stopped;
+            svc.runtime.clone()
+        };
+        self.broadcast_runtime(&rt);
+    }
+
+    pub fn kill_all_process_groups_sync(&self) {
+        if cfg!(windows) {
+            let pids: Vec<u32> = {
+                let Ok(guard) = self.inner.lock() else {
+                    return;
+                };
+                guard
+                    .services
+                    .iter()
+                    .filter(|s| s.active_run)
+                    .filter_map(|s| s.runtime.pid)
+                    .collect()
+            };
+            for pid in pids {
+                let pid_str = pid.to_string();
+                let _ = build_hidden_cmd("taskkill", &["/PID", &pid_str, "/T", "/F"]).output();
+            }
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let pids: Vec<u32> = {
+                let Ok(guard) = self.inner.lock() else {
+                    return;
+                };
+                guard
+                    .services
+                    .iter()
+                    .filter(|s| s.active_run)
+                    .filter_map(|s| s.runtime.pid)
+                    .collect()
+            };
+            for pid in pids {
+                signal_process_group(pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    pub fn restart_service(self: &Arc<Self>, service_id: &str) {
+        self.stop_service(service_id, true);
+        thread::sleep(Duration::from_millis(150));
+        let _ = self.start_service(service_id);
+    }
+
+    pub fn start_group(self: &Arc<Self>, group_name: &str) {
+        let items: Vec<(String, Option<u64>)> = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .services
+                .iter()
+                .filter(|s| s.config.group == group_name)
+                .map(|s| (s.config.id.clone(), s.config.startup_delay_ms))
+                .collect()
+        };
+
+        for (id, delay) in items {
+            let _ = self.start_service(&id);
+            if let Some(ms) = delay.filter(|&d| d > 0) {
+                thread::sleep(Duration::from_millis(ms));
+            }
+        }
+    }
+
+    pub fn stop_group(&self, group_name: &str) {
+        let ids: Vec<String> = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .services
+                .iter()
+                .filter(|s| s.config.group == group_name && s.active_run)
+                .map(|s| s.config.id.clone())
+                .collect()
+        };
+        thread::scope(|s| {
+            for id in &ids {
+                s.spawn(move || self.stop_service(id, false));
+            }
+        });
+    }
+
+    pub fn start_all(self: &Arc<Self>) {
+        let items: Vec<(String, Option<u64>)> = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .services
+                .iter()
+                .map(|s| (s.config.id.clone(), s.config.startup_delay_ms))
+                .collect()
+        };
+
+        for (id, delay) in items {
+            let _ = self.start_service(&id);
+            if let Some(ms) = delay.filter(|&d| d > 0) {
+                thread::sleep(Duration::from_millis(ms));
+            }
+        }
+    }
+
+    pub fn stop_all(&self, force: bool) {
+        let ids: Vec<String> = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .services
+                .iter()
+                .filter(|s| s.active_run)
+                .map(|s| s.config.id.clone())
+                .collect()
+        };
+        thread::scope(|s| {
+            for id in &ids {
+                s.spawn(move || self.stop_service(id, force));
+            }
+        });
+    }
+
+    pub fn kill_port(&self, port: u16) -> KillPortResult {
+        if port == 0 {
+            return KillPortResult {
+                killed_pids: Vec::new(),
+                error: None,
+            };
+        }
+        let Some(ports_by_pid) = get_listening_ports_by_pid(None) else {
+            return KillPortResult {
+                killed_pids: Vec::new(),
+                error: Some(if cfg!(windows) {
+                    "Could not list listening ports (netstat failed).".to_owned()
+                } else {
+                    "Could not list listening ports: install lsof (or ss on Linux).".to_owned()
+                }),
+            };
+        };
+
+        let self_pid = std::process::id();
+        let mut pids: HashSet<u32> = HashSet::new();
+        for (pid, ports) in ports_by_pid {
+            if pid <= 4 || pid == self_pid {
+                continue;
+            }
+            if ports.contains(&port) {
+                pids.insert(pid);
+            }
+        }
+
+        let mut killed_pids = Vec::new();
+        for pid in pids {
+            if cfg!(windows) {
+                let pid_str = pid.to_string();
+                if let Ok(out) =
+                    build_hidden_cmd("taskkill", &["/PID", &pid_str, "/T", "/F"]).output()
+                {
+                    if out.status.success() {
+                        killed_pids.push(pid);
+                    }
+                }
+            } else {
+                #[cfg(unix)]
+                {
+                    let res = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                    if res == 0 {
+                        killed_pids.push(pid);
+                    }
+                }
+            }
+        }
+        KillPortResult {
+            killed_pids,
+            error: None,
+        }
+    }
+
+    fn append_system_line_locked(svc: &mut ManagedService, text: &str, is_error: bool) {
+        let forced = if is_error {
+            Some(LogLevel::Error)
+        } else {
+            Some(LogLevel::System)
+        };
+        for part in text.split('\n') {
+            let clean = part.strip_suffix('\r').unwrap_or(part);
+            let _ = Self::ingest_line_locked(svc, clean, LogStream::System, forced);
+        }
+    }
+
+    fn ingest_line_locked(
+        svc: &mut ManagedService,
+        raw_input: &str,
+        stream: LogStream,
+        forced_level: Option<LogLevel>,
+    ) -> Option<ServiceRuntimeState> {
+        let now = now_ms();
+        let parsed = parse_ansi_line(raw_input);
+        let level = forced_level.unwrap_or_else(|| classify_log_level(&parsed.raw, stream));
+
+        let mut is_error_start = false;
+        let mut error_block_id: Option<u64> = None;
+
+        if level == LogLevel::Error {
+            let continuation = svc.active_error_block_id.is_some()
+                && now.saturating_sub(svc.last_error_at) < 1500
+                && (is_stack_trace_continuation(&parsed.raw) || stream == LogStream::Stderr);
+
+            if continuation {
+                error_block_id = svc.active_error_block_id;
+            } else {
+                is_error_start = true;
+                let id = svc.next_error_block_id;
+                svc.next_error_block_id += 1;
+                svc.active_error_block_id = Some(id);
+                svc.runtime.error_count += 1;
+                error_block_id = Some(id);
+            }
+            svc.last_error_at = now;
+        } else if svc.active_error_block_id.is_some()
+            && now.saturating_sub(svc.last_error_at) < 1500
+            && is_stack_trace_continuation(&parsed.raw)
+        {
+            error_block_id = svc.active_error_block_id;
+            svc.last_error_at = now;
+        } else {
+            svc.active_error_block_id = None;
+        }
+
+        if level == LogLevel::Warn {
+            svc.runtime.warn_count += 1;
+        }
+
+        let mut became_running = None;
+        if svc.runtime.status == ServiceStatus::Starting {
+            if let Some(ref re) = svc.ready_regex {
+                if re.is_match(&parsed.raw) {
+                    svc.runtime.status = ServiceStatus::Running;
+                    became_running = Some(svc.runtime.clone());
+                }
+            }
+        }
+
+        let id = svc.next_line_id;
+        svc.next_line_id += 1;
+        let seq = NEXT_GLOBAL_LINE_SEQ.fetch_add(1, Ordering::Relaxed);
+
+        let line = LogLine {
+            id,
+            seq,
+            service_id: svc.config.id.clone(),
+            timestamp: now,
+            stream,
+            level,
+            raw: parsed.raw,
+            spans: parsed.spans,
+            is_error_start: if is_error_start { Some(true) } else { None },
+            error_block_id,
+        };
+
+        svc.logs.push(line.clone());
+        if svc.logs.len() > MAX_LOG_LINES + LOG_TRIM_CHUNK {
+            let excess = svc.logs.len() - MAX_LOG_LINES;
+            svc.logs.drain(0..excess);
+        }
+        svc.runtime.line_count = svc.logs.len();
+        svc.pending_batch.push(line);
+
+        became_running
+    }
+}
+
+#[cfg(unix)]
+fn status_signal_name(status: Option<&std::process::ExitStatus>) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    status.and_then(|s| s.signal()).map(|sig| match sig {
+        libc::SIGKILL => "SIGKILL".to_owned(),
+        libc::SIGTERM => "SIGTERM".to_owned(),
+        libc::SIGINT => "SIGINT".to_owned(),
+        other => format!("SIG{}", other),
+    })
+}
+
+#[cfg(not(unix))]
+fn status_signal_name(_status: Option<&std::process::ExitStatus>) -> Option<String> {
+    None
+}
+
+fn load_settings(settings_path: &Path) -> AppSettingsFile {
+    let default = AppSettingsFile {
+        mode: StorageMode::Global,
+        workspace_root: None,
+        recent_workspaces: Vec::new(),
+    };
+    let Ok(raw) = fs::read_to_string(settings_path) else {
+        return default;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return default;
+    };
+    let mode = if parsed.get("mode").and_then(|v| v.as_str()) == Some("workspace") {
+        StorageMode::Workspace
+    } else {
+        StorageMode::Global
+    };
+    let workspace_root = parsed
+        .get("workspaceRoot")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| resolve_abs(Path::new(s)).to_string_lossy().into_owned());
+    let recent_workspaces = parsed
+        .get("recentWorkspaces")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| resolve_abs(Path::new(s)).to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    AppSettingsFile {
+        mode,
+        workspace_root,
+        recent_workspaces,
+    }
+}
+
+fn save_settings(settings_path: &Path, state: &ConfigStorageState) {
+    let payload = AppSettingsFile {
+        mode: state.mode,
+        workspace_root: state.workspace_root.clone(),
+        recent_workspaces: state.recent_workspaces.clone(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&payload) {
+        let _ = write_file_atomic(settings_path, &json);
+    }
+}
+
+fn resolve_initial_storage_state(
+    settings_path: &Path,
+    global_config_path: &Path,
+    initial_workspace_root: Option<PathBuf>,
+) -> ConfigStorageState {
+    let settings = load_settings(settings_path);
+    let mut mode = settings.mode;
+    let mut workspace_root = settings.workspace_root;
+    let mut recent_workspaces = settings.recent_workspaces;
+
+    if let Some(init_root) = initial_workspace_root {
+        if init_root.exists() {
+            let resolved = resolve_abs(&init_root).to_string_lossy().into_owned();
+            mode = StorageMode::Workspace;
+            workspace_root = Some(resolved.clone());
+            recent_workspaces = merge_recent_workspaces(&recent_workspaces, &resolved);
+        }
+    } else if mode == StorageMode::Workspace {
+        let valid = workspace_root
+            .as_ref()
+            .map(|r| Path::new(r).exists())
+            .unwrap_or(false);
+        if !valid {
+            mode = StorageMode::Global;
+            workspace_root = None;
+        }
+    }
+
+    let config_file_path = if mode == StorageMode::Workspace {
+        if let Some(ref root) = workspace_root {
+            Path::new(root)
+                .join(WORKSPACE_CONFIG_FILENAME)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            global_config_path.to_string_lossy().into_owned()
+        }
+    } else {
+        global_config_path.to_string_lossy().into_owned()
+    };
+
+    let state = ConfigStorageState {
+        mode,
+        workspace_root,
+        config_file_path,
+        recent_workspaces,
+        load_warning: None,
+    };
+    save_settings(settings_path, &state);
+    state
+}

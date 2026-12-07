@@ -1,97 +1,155 @@
-import { execFileSync } from 'child_process';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(__dirname, '..');
-const exePath = path.join(
-  rootDir,
-  'release',
-  `Multi-Service Console-win32-${process.arch}`,
-  'Multi-Service Console.exe'
-);
-const workingDir = path.dirname(exePath);
+const rootDir = path.resolve(__dirname, "..");
+const appName = "Multi-Service Console";
+const binaryName = "multi-service-console.exe";
 
 const args = new Set(process.argv.slice(2));
-const forceBuild = args.has('--build');
-const desktopOnly = args.has('--desktop');
-const startMenuOnly = args.has('--startmenu');
+const forceBuild = args.has("--build");
+const desktopOnly = args.has("--desktop");
+const startMenuOnly = args.has("--startmenu") || args.has("--applications");
 const createDesktop = !startMenuOnly || desktopOnly;
-const createStartMenu = !desktopOnly || startMenuOnly;
+const createAppMenu = !desktopOnly || startMenuOnly;
 
-if (process.platform !== 'win32') {
-  console.error(
-    'Shortcuts are created on Windows only. On macOS, drag ' +
-      '"release/Multi-Service Console-darwin-<arch>/Multi-Service Console.app" into /Applications.'
-  );
-  process.exit(1);
-}
+function runTauriBuild(extraArgs) {
+  const cargoBin = path.join(os.homedir(), ".cargo", "bin");
+  const env = {
+    ...process.env,
+    PATH: cargoBin ? `${cargoBin}${path.delimiter}${process.env.PATH || ""}` : process.env.PATH,
+  };
 
-if (forceBuild || !fs.existsSync(exePath)) {
-  console.log('Packaging Multi-Service Console.exe...');
-  // Spawning npm.cmd directly fails with EINVAL on current Node versions, so
-  // run npm's JS entry point through node when npm provides it.
-  // npm_execpath can also be a native binary (bun, standalone pnpm.exe).
   if (process.env.npm_execpath && /\.[cm]?js$/i.test(process.env.npm_execpath)) {
-    execFileSync(process.execPath, [process.env.npm_execpath, 'run', 'package'], {
-      cwd: rootDir,
-      stdio: 'inherit'
-    });
+    execFileSync(
+      process.execPath,
+      [process.env.npm_execpath, "run", "tauri", "--", "build", ...extraArgs],
+      { cwd: rootDir, env, stdio: "inherit" }
+    );
   } else {
-    execFileSync('npm.cmd', ['run', 'package'], {
+    execFileSync("npm", ["run", "tauri", "--", "build", ...extraArgs], {
       cwd: rootDir,
-      stdio: 'inherit',
-      shell: true
+      env,
+      stdio: "inherit",
+      shell: process.platform === "win32",
     });
   }
 }
 
-if (!fs.existsSync(exePath)) {
-  console.error(`Executable not found at: ${exePath}`);
+if (process.platform === "win32") {
+  const exePath = path.join(rootDir, "src-tauri", "target", "release", binaryName);
+  const workingDir = path.dirname(exePath);
+
+  if (forceBuild || !fs.existsSync(exePath)) {
+    console.log(`Building ${appName} release binary...`);
+    runTauriBuild(["--no-bundle"]);
+  }
+
+  if (!fs.existsSync(exePath)) {
+    console.error(`Executable not found at: ${exePath}`);
+    process.exit(1);
+  }
+
+  const iconLocation = `${exePath},0`;
+  const targets = [];
+  if (createDesktop) {
+    targets.push({ label: "Desktop shortcut", folder: "Desktop" });
+  }
+  if (createAppMenu) {
+    targets.push({ label: "Start Menu shortcut", folder: "Programs" });
+  }
+
+  const psLines = [
+    "$ErrorActionPreference = 'Stop'",
+    "$shell = New-Object -ComObject WScript.Shell",
+    `$target = '${exePath.replace(/'/g, "''")}'`,
+    `$workdir = '${workingDir.replace(/'/g, "''")}'`,
+    `$iconLoc = '${iconLocation.replace(/'/g, "''")}'`,
+  ];
+
+  for (const { label, folder } of targets) {
+    psLines.push(
+      `$dir = [Environment]::GetFolderPath('${folder}')`,
+      `if ([string]::IsNullOrWhiteSpace($dir)) { throw "Could not resolve folder '${folder}'" }`,
+      `$lnk = Join-Path $dir '${appName}.lnk'`,
+      "$sc = $shell.CreateShortcut($lnk)",
+      "$sc.TargetPath = $target",
+      "$sc.WorkingDirectory = $workdir",
+      "$sc.IconLocation = $iconLoc",
+      `$sc.Description = '${appName}'`,
+      "$sc.Save()",
+      `Write-Output "${label}: $lnk"`
+    );
+  }
+
+  const encoded = Buffer.from(psLines.join("\n"), "utf16le").toString("base64");
+  execFileSync(
+    "powershell.exe",
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+    { stdio: "inherit" }
+  );
+} else if (process.platform === "darwin") {
+  const appBundle = path.join(
+    rootDir,
+    "src-tauri",
+    "target",
+    "release",
+    "bundle",
+    "macos",
+    `${appName}.app`
+  );
+
+  if (forceBuild || !fs.existsSync(appBundle)) {
+    console.log(`Building ${appName}.app bundle...`);
+    runTauriBuild(["--bundles", "app"]);
+  }
+
+  if (!fs.existsSync(appBundle)) {
+    console.error(`App bundle not found at: ${appBundle}`);
+    process.exit(1);
+  }
+
+  let installedAppPath = appBundle;
+  if (createAppMenu) {
+    let appsDir = "/Applications";
+    try {
+      fs.accessSync(appsDir, fs.constants.W_OK);
+    } catch {
+      appsDir = path.join(os.homedir(), "Applications");
+      fs.mkdirSync(appsDir, { recursive: true });
+    }
+    const destApp = path.join(appsDir, `${appName}.app`);
+    fs.rmSync(destApp, { recursive: true, force: true });
+    execFileSync("ditto", [appBundle, destApp], { stdio: "inherit" });
+    installedAppPath = destApp;
+    console.log(`Installed app: ${destApp}`);
+  }
+
+  if (createDesktop) {
+    const desktopDir = path.join(os.homedir(), "Desktop");
+    const aliasPath = path.join(desktopDir, appName);
+    const aliasAppPath = path.join(desktopDir, `${appName}.app`);
+    fs.rmSync(aliasPath, { recursive: true, force: true });
+    fs.rmSync(aliasAppPath, { recursive: true, force: true });
+
+    try {
+      const esc = (s) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const script = [
+        'tell application "Finder"',
+        `  make new alias file at (POSIX file "${esc(desktopDir)}") to (POSIX file "${esc(installedAppPath)}") with properties {name:"${esc(appName)}"}`,
+        "end tell",
+      ].join("\n");
+      execFileSync("osascript", ["-e", script], { stdio: "inherit" });
+      console.log(`Desktop shortcut: ${aliasPath}`);
+    } catch {
+      fs.symlinkSync(installedAppPath, aliasPath);
+      console.log(`Desktop symlink: ${aliasPath}`);
+    }
+  }
+} else {
+  console.error("Shortcuts are only supported on Windows and macOS.");
   process.exit(1);
 }
-
-const iconLocation = `${exePath},0`;
-
-const psLines = [
-  '$shell = New-Object -ComObject WScript.Shell',
-  `$target = '${exePath.replace(/'/g, "''")}'`,
-  `$workdir = '${workingDir.replace(/'/g, "''")}'`,
-  `$iconLoc = '${iconLocation.replace(/'/g, "''")}'`
-];
-
-if (createDesktop) {
-  psLines.push(
-    "$desktopDir = [Environment]::GetFolderPath('Desktop')",
-    "$desktopLnk = Join-Path $desktopDir 'Multi-Service Console.lnk'",
-    '$s1 = $shell.CreateShortcut($desktopLnk)',
-    '$s1.TargetPath = $target',
-    '$s1.WorkingDirectory = $workdir',
-    '$s1.IconLocation = $iconLoc',
-    "$s1.Description = 'Multi-Service Console'",
-    '$s1.Save()',
-    'Write-Output "Desktop shortcut: $desktopLnk"'
-  );
-}
-
-if (createStartMenu) {
-  psLines.push(
-    "$programsDir = [Environment]::GetFolderPath('Programs')",
-    "$startLnk = Join-Path $programsDir 'Multi-Service Console.lnk'",
-    '$s2 = $shell.CreateShortcut($startLnk)',
-    '$s2.TargetPath = $target',
-    '$s2.WorkingDirectory = $workdir',
-    '$s2.IconLocation = $iconLoc',
-    "$s2.Description = 'Multi-Service Console'",
-    '$s2.Save()',
-    'Write-Output "Start Menu shortcut: $startLnk"'
-  );
-}
-
-const encoded = Buffer.from(psLines.join('\n'), 'utf16le').toString('base64');
-execFileSync(
-  'powershell.exe',
-  ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-  { stdio: 'inherit' }
-);

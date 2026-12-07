@@ -38,7 +38,9 @@ import { ScanWorkspaceModal } from './components/ScanWorkspaceModal';
 import { ServiceFormModal } from './components/ServiceFormModal';
 import { SettingsModal, ThemePreference } from './components/SettingsModal';
 import {
+  FONT_PREFERENCES_STORAGE_KEY,
   FontPreferences,
+  applyFontPreferences,
   loadFontPreferences,
   saveAndApplyFontPreferences
 } from './utils/fontPreferences';
@@ -162,7 +164,7 @@ export const App: React.FC = () => {
   }, [effectiveDark, themePreference]);
 
   useLayoutEffect(() => {
-    saveAndApplyFontPreferences(fontPreferences);
+    applyFontPreferences(fontPreferences);
   }, [fontPreferences]);
 
   const handleChangeFonts = useCallback((next: FontPreferences) => {
@@ -172,10 +174,10 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
-      if (e.key === 'msc.fontPreferences') {
+      if (e.key === FONT_PREFERENCES_STORAGE_KEY) {
         const next = loadFontPreferences();
         setFontPreferences(next);
-        saveAndApplyFontPreferences(next);
+        applyFontPreferences(next);
       } else if (
         e.key === 'msc.themePreference' &&
         (e.newValue === 'system' ||
@@ -567,7 +569,6 @@ export const App: React.FC = () => {
             fontPreferences={fontPreferences}
             onChangeFonts={handleChangeFonts}
             onClose={() => {
-              saveAndApplyFontPreferences(fontPreferences);
               setSettingsModalOpen(false);
             }}
           />
