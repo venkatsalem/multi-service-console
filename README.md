@@ -137,28 +137,24 @@ Workspace configs live at `<workspace>/multi-service-console.json` and support r
 
 ```text
 multi-service-console/
-├── assets/                  # App icon (icon.png, icon.ico)
-├── electron/
-│   ├── main.ts              # Electron windows, IPC handlers, dialogs, pop-outs
-│   ├── preload.ts           # Typed contextBridge API
-│   ├── processManager.ts    # Child process lifecycle, process-tree kill, PID/port tracking, log buffer
-│   ├── shellEnv.ts          # Loads the login-shell environment on macOS/Linux
-│   ├── ansiParser.ts        # ANSI SGR parser & log/stack-trace classifier
-│   └── workspaceScanner.ts  # Auto-discovery for Maven/Gradle/Node/Docker/Python
-├── shared/
-│   └── types.ts             # Shared TypeScript interfaces
-├── src/
+├── assets/                  # App icon source plus generated PNG/ICO
+├── shared/                  # Shared TypeScript API and interfaces
+│   ├── api.ts
+│   └── types.ts
+├── src/                     # React frontend
 │   ├── App.tsx              # Main shell, top bar, workspace switcher, pop-out mode
-│   ├── components/
-│   │   ├── ProcessSidebar.tsx
-│   │   ├── ConsolePane.tsx
-│   │   ├── ServiceFormModal.tsx
-│   │   └── ScanWorkspaceModal.tsx
+│   ├── components/          # Sidebar, console panes, forms and modals
+│   ├── lib/                 # Typed Tauri IPC client
+│   ├── utils/               # Font and platform helpers
 │   └── styles.css           # Light/Dark themes & layout styles
+├── src-tauri/               # Rust backend and Tauri configuration
+│   ├── src/                 # Process lifecycle, workspace scanning, IPC commands
+│   ├── icons/               # Generated platform icon set
+│   ├── build.rs
+│   └── tauri.conf.json
 └── scripts/
-    ├── package.mjs          # @electron/packager build script
+    ├── clean.mjs            # Removes frontend and Rust build artifacts
     └── create-shortcut.mjs  # Windows Desktop & Start Menu shortcut generator
-                             # (package.mjs builds Windows, macOS and Linux apps)
 ```
 
 ---
@@ -168,7 +164,7 @@ multi-service-console/
 Contributions, bug reports, and feature ideas are welcome!
 
 1. Fork the repository and create a feature branch.
-2. Run `npm run build` to verify TypeScript (`tsconfig.json` and `tsconfig.electron.json`) and Vite production builds pass cleanly.
+2. Run `npm run build` to verify the TypeScript and Vite production builds pass cleanly, then `npm run tauri build` to verify the native app and installer bundle.
 3. Open a pull request with a clear description of your change.
 
 ## License
