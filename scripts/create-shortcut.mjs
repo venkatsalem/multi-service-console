@@ -6,8 +6,8 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
-const appName = "Multi-Service Console";
-const binaryName = "multi-service-console.exe";
+const appName = "ProcessSangam";
+const binaryName = "processsangam.exe";
 
 const args = new Set(process.argv.slice(2));
 const forceBuild = args.has("--build");

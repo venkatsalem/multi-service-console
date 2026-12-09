@@ -53,7 +53,8 @@ const MAX_LOG_LINES: usize = 25_000;
 const LOG_TRIM_CHUNK: usize = 1_000;
 const BATCH_FLUSH_MS: u64 = 60;
 const PROCESS_POLL_MS: u64 = 3000;
-const WORKSPACE_CONFIG_FILENAME: &str = "multi-service-console.json";
+const WORKSPACE_CONFIG_FILENAME: &str = "processsangam.json";
+const LEGACY_WORKSPACE_CONFIG_FILENAME: &str = "multi-service-console.json";
 const MAX_RECENT_WORKSPACES: usize = 10;
 const PROCESS_TABLE_PS: &str = "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress";
 
@@ -320,23 +321,24 @@ fn merge_recent_workspaces(list: &[String], root: &str) -> Vec<String> {
     out
 }
 
-fn legacy_electron_data_dirs() -> Vec<PathBuf> {
+fn legacy_data_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(base) = dirs::data_dir() {
+        out.push(base.join("com.venkatsalem.multiserviceconsole"));
         out.push(base.join("multi-service-console"));
         out.push(base.join("Multi-Service Console"));
     }
     out
 }
 
-fn maybe_migrate_electron_files(app_data_dir: &Path) {
+fn maybe_migrate_legacy_files(app_data_dir: &Path) {
     let _ = fs::create_dir_all(app_data_dir);
     for file_name in ["services.json", "settings.json"] {
         let dest = app_data_dir.join(file_name);
         if dest.exists() {
             continue;
         }
-        for legacy_dir in legacy_electron_data_dirs() {
+        for legacy_dir in legacy_data_dirs() {
             let src = legacy_dir.join(file_name);
             if src.is_file() {
                 let _ = fs::copy(&src, &dest);
@@ -621,7 +623,7 @@ fn signal_process_group(pid: u32, sig: i32) -> bool {
 
 impl ProcessManager {
     pub fn new(app_data_dir: PathBuf, initial_workspace_root: Option<PathBuf>) -> Arc<Self> {
-        maybe_migrate_electron_files(&app_data_dir);
+        maybe_migrate_legacy_files(&app_data_dir);
         let global_config_path = app_data_dir.join("services.json");
         let settings_path = app_data_dir.join("settings.json");
 
@@ -1080,6 +1082,18 @@ impl ProcessManager {
         }
     }
 
+    fn workspace_config_path(root: &Path) -> PathBuf {
+        let current = root.join(WORKSPACE_CONFIG_FILENAME);
+        if current.exists() {
+            return current;
+        }
+        let legacy = root.join(LEGACY_WORKSPACE_CONFIG_FILENAME);
+        if legacy.exists() {
+            return legacy;
+        }
+        current
+    }
+
     pub fn open_workspace(&self, folder_path: &str) -> Result<WorkspaceSwitchResult, String> {
         let resolved_root = resolve_abs(Path::new(folder_path));
         if !resolved_root.exists() {
@@ -1093,7 +1107,7 @@ impl ProcessManager {
         }
 
         let root_str = resolved_root.to_string_lossy().into_owned();
-        let config_file_path = resolved_root.join(WORKSPACE_CONFIG_FILENAME);
+        let config_file_path = Self::workspace_config_path(&resolved_root);
         let created_new_file = !config_file_path.exists();
 
         let (storage, snapshots) = {
@@ -1148,7 +1162,7 @@ impl ProcessManager {
         }
 
         let root_str = resolved_root.to_string_lossy().into_owned();
-        let config_file_path = resolved_root.join(WORKSPACE_CONFIG_FILENAME);
+        let config_file_path = Self::workspace_config_path(&resolved_root);
 
         let (storage, snapshots) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1529,7 +1543,7 @@ impl ProcessManager {
             if svc.active_run && svc.runtime.status == ServiceStatus::Stopping {
                 Self::append_system_line_locked(
                     svc,
-                    "[multi-service-console] Still stopping the previous instance; start it again once it has stopped.",
+                    "[processsangam] Still stopping the previous instance; start it again once it has stopped.",
                     false,
                 );
                 return Some(svc.runtime.clone());
@@ -1539,7 +1553,7 @@ impl ProcessManager {
                 svc.runtime.status = ServiceStatus::Crashed;
                 svc.runtime.exit_code = Some(-1);
                 let msg = format!(
-                    "[multi-service-console] Working directory does not exist: {}",
+                    "[processsangam] Working directory does not exist: {}",
                     svc.config.cwd
                 );
                 Self::append_system_line_locked(svc, &msg, true);
@@ -1579,7 +1593,7 @@ impl ProcessManager {
                 .find(|s| s.config.id == cfg.id && s.generation == gen)
             {
                 let banner = format!(
-                    "[multi-service-console] Starting \"{}\" in {}\n> {}",
+                    "[processsangam] Starting \"{}\" in {}\n> {}",
                     cfg.name, cfg.cwd, resolved_command
                 );
                 Self::append_system_line_locked(svc, &banner, false);
@@ -1630,7 +1644,7 @@ impl ProcessManager {
                     {
                         Self::append_system_line_locked(
                             svc,
-                            &format!("[multi-service-console] Spawn error: {}", err),
+                            &format!("[processsangam] Spawn error: {}", err),
                             true,
                         );
                         svc.runtime.status = ServiceStatus::Crashed;
@@ -1781,7 +1795,7 @@ impl ProcessManager {
             Self::append_system_line_locked(
                 svc,
                 &format!(
-                    "[multi-service-console] Process exited (code={}{})",
+                    "[processsangam] Process exited (code={}{})",
                     code_label, sig_label
                 ),
                 svc.runtime.status == ServiceStatus::Crashed,
@@ -1833,7 +1847,7 @@ impl ProcessManager {
             Self::append_system_line_locked(
                 svc,
                 &format!(
-                    "[multi-service-console] Stopping process{}{}...",
+                    "[processsangam] Stopping process{}{}...",
                     pid_label, force_label
                 ),
                 false,
@@ -2358,8 +2372,7 @@ fn resolve_initial_storage_state(
 
     let config_file_path = if mode == StorageMode::Workspace {
         if let Some(ref root) = workspace_root {
-            Path::new(root)
-                .join(WORKSPACE_CONFIG_FILENAME)
+            ProcessManager::workspace_config_path(Path::new(root))
                 .to_string_lossy()
                 .into_owned()
         } else {

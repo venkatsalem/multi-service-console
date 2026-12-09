@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for Multi-Service Console",
+  "description": "Default capabilities for ProcessSangam",
   "windows": ["main", "popout-*"],
   "permissions": [
     "core:default",

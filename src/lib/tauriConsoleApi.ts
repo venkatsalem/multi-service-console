@@ -120,7 +120,7 @@ export async function createTauriConsoleApi(): Promise<MultiServiceConsoleApi> {
       if (!target) {
         const chosen = await open({
           directory: true,
-          title: 'Open Workspace Folder (multi-service-console.json)',
+          title: 'Open Workspace Folder (processsangam.json)',
         });
         if (!chosen || Array.isArray(chosen)) return null;
         target = chosen;
@@ -242,7 +242,7 @@ export async function createTauriConsoleApi(): Promise<MultiServiceConsoleApi> {
     async exportConfigs() {
       const chosen = await save({
         title: 'Export Service Configurations',
-        defaultPath: 'multi-service-console.json',
+        defaultPath: 'processsangam.json',
         filters: [{ name: 'JSON', extensions: ['json'] }],
       });
       if (!chosen) return false;

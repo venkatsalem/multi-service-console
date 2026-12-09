@@ -1,4 +1,4 @@
-name: Build Multi-Service Console (Tauri)
+name: Build ProcessSangam (Tauri)
 
 on:
   push:
@@ -54,7 +54,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: multi-service-console-${{ matrix.platform }}
+          name: processsangam-${{ matrix.platform }}
           path: |
             src-tauri/target/**/bundle/dmg/*.dmg
             src-tauri/target/**/bundle/macos/*.app.tar.gz

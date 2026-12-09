@@ -50,7 +50,7 @@ fn resolve_app_data_dir(app: &AppHandle) -> PathBuf {
     app.path().app_data_dir().unwrap_or_else(|_| {
         dirs::data_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("com.venkatsalem.multiserviceconsole")
+            .join("com.venkatsalem.processsangam")
     })
 }
 
@@ -365,7 +365,7 @@ fn confirm_stop_and_quit(app: AppHandle) {
                 "are"
             };
             let msg = format!(
-                "{} service process{} {} still running.\n\nClosing Multi-Service Console will stop all running child process trees before exiting.",
+                "{} service process{} {} still running.\n\nClosing ProcessSangam will stop all running child process trees before exiting.",
                 running,
                 if running == 1 { "" } else { "es" },
                 noun
@@ -488,7 +488,7 @@ pub fn run() {
             shell_ops::write_clipboard,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Multi-Service Console Tauri application");
+        .expect("error while building ProcessSangam Tauri application");
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {

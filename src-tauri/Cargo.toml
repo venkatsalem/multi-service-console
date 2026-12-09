@@ -1,5 +1,5 @@
 [package]
-name = "multi-service-console"
+name = "processsangam"
 version = "0.1.0"
 description = "IntelliJ-style multi-service process launcher and console log viewer built with Tauri, React, Rust, and TypeScript"
 authors = ["Venkat Sadasivam"]
@@ -7,7 +7,7 @@ license = "MIT"
 edition = "2021"
 
 [lib]
-name = "multi_service_console_lib"
+name = "processsangam_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

@@ -522,7 +522,7 @@ export const App: React.FC = () => {
           <div className="top-bar-left">
             <div className="app-title">
               <span
-                title="Multi-Service Console"
+                title="ProcessSangam"
                 style={{ display: 'inline-flex', alignItems: 'center' }}
               >
                 <Terminal size={16} className="app-logo-icon" />
@@ -608,7 +608,7 @@ export const App: React.FC = () => {
           </button>
 
           <span
-            title="Multi-Service Console"
+            title="ProcessSangam"
             style={{ display: 'inline-flex', alignItems: 'center' }}
           >
             <Terminal size={16} className="app-logo-icon" />
@@ -662,7 +662,7 @@ export const App: React.FC = () => {
                   <FolderOpen size={14} />
                   <div className="storage-menu-item-text">
                     <span>Open Workspace Folder...</span>
-                    <small>Load or create multi-service-console.json</small>
+                    <small>Load or create processsangam.json</small>
                   </div>
                 </button>
 

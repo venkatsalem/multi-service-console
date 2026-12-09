@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/icon.png" alt="Multi-Service Console" width="96" />
+  <img src="assets/icon.png" alt="ProcessSangam" width="96" />
 </p>
 
-# Multi-Service Console
+# ProcessSangam
 
 An IntelliJ-inspired desktop process launcher and live console log viewer for running multiple microservices, frontend dev servers, databases, and messaging infrastructure (Java / Spring Boot, Node.js, Kafka, Docker Compose, Python, or custom shell commands) from a single window.
 
@@ -10,9 +10,9 @@ Built with **Tauri v2**, **Rust**, **React**, **TypeScript**, and **Vite**.
 
 ---
 
-## Why Multi-Service Console?
+## Why ProcessSangam?
 
-When working on multi-service applications, juggling half a dozen terminal tabs—remembering commands, working directories, ports, and hunting through scrolled-off stack traces—gets exhausting. Multi-Service Console keeps all your project commands organized on the left and gives you a fast, searchable, IntelliJ-style console on the right.
+When working on multi-service applications, juggling half a dozen terminal tabs—remembering commands, working directories, ports, and hunting through scrolled-off stack traces—gets exhausting. ProcessSangam keeps all your project commands organized on the left and gives you a fast, searchable, IntelliJ-style console on the right.
 
 ## Features
 
@@ -35,8 +35,8 @@ When working on multi-service applications, juggling half a dozen terminal tabs�
 - **Pop-Out Windows:** Detach any service console into a separate larger window for multi-monitor debugging.
 
 ### Global & Workspace Configuration
-- **Global Profile:** Stores personal services in `services.json` in the app's data folder: `%APPDATA%\multi-service-console\` on Windows, `~/Library/Application Support/multi-service-console/` on macOS, `~/.config/multi-service-console/` on Linux.
-- **Workspace Mode (`multi-service-console.json`):** Open any project folder to store services directly in `<workspace>\multi-service-console.json` with automatic relative `cwd` paths (Git-friendly for sharing with teammates), or pass a workspace path as a CLI argument on launch.
+- **Global Profile:** Stores personal services in `services.json` in the app's data folder: `%APPDATA%\com.venkatsalem.processsangam\` on Windows, `~/Library/Application Support/com.venkatsalem.processsangam/` on macOS, `~/.config/com.venkatsalem.processsangam/` on Linux.
+- **Workspace Mode (`processsangam.json`):** Open any project folder to store services directly in `<workspace>\processsangam.json` with automatic relative `cwd` paths (Git-friendly for sharing with teammates), or pass a workspace path as a CLI argument on launch. Existing workspaces that still use the legacy `multi-service-console.json` filename keep loading and saving in place.
 - **Workspace Scanner:** Scan a folder up to 3 levels deep to auto-discover `package.json` scripts, Maven (`pom.xml`), Gradle (`build.gradle`), `docker-compose.yml`, and Django (`manage.py`) services.
 - **JSON Import / Export & Themes:** Export or import service lists as JSON and switch between **System**, **Light**, and **Dark** themes.
 
@@ -53,8 +53,8 @@ When working on multi-service applications, juggling half a dozen terminal tabs�
 ### Run From Source
 
 ```bash
-git clone https://github.com/venkatsalem/multi-service-console.git
-cd multi-service-console
+git clone https://github.com/venkatsalem/ProcessSangam.git
+cd ProcessSangam
 npm install
 npm run tauri dev
 ```
@@ -94,7 +94,7 @@ npm run clean -- --keep-rust       # Remove dist/ bundles while keeping Rust tar
 
 ### macOS Notes
 
-The `.app` bundle built locally under `src-tauri/target/release/bundle/macos/Multi-Service Console.app` is unsigned by default, so the first launch may require right-click → **Open**.
+The `.app` bundle built locally under `src-tauri/target/release/bundle/macos/ProcessSangam.app` is unsigned by default, so the first launch may require right-click → **Open**.
 
 Services run through `/bin/sh` with the environment of your login shell (`PATH`, `JAVA_HOME`, nvm, SDKMAN, …), so commands work the same as in Terminal even when the app is launched from Finder or the Dock. In multi-line commands, end a line with `\` to continue it (Windows uses `^`).
 
@@ -102,7 +102,7 @@ Services run through `/bin/sh` with the environment of your login shell (`PATH`,
 
 ## Workspace Config Format
 
-Workspace configs live at `<workspace>/multi-service-console.json` and support relative `cwd` paths:
+Workspace configs live at `<workspace>/processsangam.json` and support relative `cwd` paths:
 
 ```json
 {
@@ -136,7 +136,7 @@ Workspace configs live at `<workspace>/multi-service-console.json` and support r
 ## Project Structure
 
 ```text
-multi-service-console/
+ProcessSangam/
 ├── assets/                  # App icon source plus generated PNG/ICO
 ├── shared/                  # Shared TypeScript API and interfaces
 │   ├── api.ts

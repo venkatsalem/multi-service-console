@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Multi-Service Console",
+  "productName": "ProcessSangam",
   "version": "0.1.0",
-  "identifier": "com.venkatsalem.multiserviceconsole",
+  "identifier": "com.venkatsalem.processsangam",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:5174",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Multi-Service Console",
+        "title": "ProcessSangam",
         "width": 1480,
         "height": 920,
         "minWidth": 960,
